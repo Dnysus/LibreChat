@@ -33,6 +33,7 @@ import { createAgentApiKeyModel } from './agentApiKey';
 import { createTransactionModel } from './transaction';
 import { createPromptGroupModel } from './promptGroup';
 import { createSystemGrantModel } from './systemGrant';
+import { createAgentEventLogModel } from './eventLog';
 import { createAgentEventWatchModel } from './watch';
 import { createPluginAuthModel } from './pluginAuth';
 import { createSharedLinkModel } from './sharedLink';
@@ -40,7 +41,6 @@ import { createAccessRoleModel } from './accessRole';
 import { createToolFavoriteModel } from './favorite';
 import { createAgentChannelModel } from './channel';
 import { createMCPServerModel } from './mcpServer';
-import { createAssistantModel } from './assistant';
 import { createSkillFileModel } from './skillFile';
 import { createConversationModel } from './convo';
 import { createToolCallModel } from './toolCall';
@@ -99,7 +99,6 @@ export function createModels(mongoose: typeof import('mongoose')): {
   MCPServer: ReturnType<typeof createMCPServerModel>;
   Role: ReturnType<typeof createRoleModel>;
   Action: ReturnType<typeof createActionModel>;
-  Assistant: ReturnType<typeof createAssistantModel>;
   File: ReturnType<typeof createFileModel>;
   Banner: ReturnType<typeof createBannerModel>;
   Key: ReturnType<typeof createKeyModel>;
@@ -133,6 +132,7 @@ export function createModels(mongoose: typeof import('mongoose')): {
   AgentEventConnection: ReturnType<typeof createAgentEventConnectionModel>;
   AgentEventSubscription: ReturnType<typeof createAgentEventSubscriptionModel>;
   AgentEventWatch: ReturnType<typeof createAgentEventWatchModel>;
+  AgentEventLog: ReturnType<typeof createAgentEventLogModel>;
   Schedule: ReturnType<typeof createScheduleModel>;
   ScheduleRun: ReturnType<typeof createScheduleRunModel>;
   RefreshTokenBridge: ReturnType<typeof createRefreshTokenBridgeModel>;
@@ -168,7 +168,6 @@ export function createModels(mongoose: typeof import('mongoose')): {
     MCPServer: createMCPServerModel(mongoose),
     Role: createRoleModel(mongoose),
     Action: createActionModel(mongoose),
-    Assistant: createAssistantModel(mongoose),
     File: createFileModel(mongoose),
     Banner: createBannerModel(mongoose),
     Key: createKeyModel(mongoose),
@@ -202,6 +201,7 @@ export function createModels(mongoose: typeof import('mongoose')): {
     AgentEventConnection: createAgentEventConnectionModel(mongoose),
     AgentEventSubscription: createAgentEventSubscriptionModel(mongoose),
     AgentEventWatch: createAgentEventWatchModel(mongoose),
+    AgentEventLog: createAgentEventLogModel(mongoose),
     Schedule: createScheduleModel(mongoose),
     ScheduleRun: createScheduleRunModel(mongoose),
     RefreshTokenBridge: createRefreshTokenBridgeModel(mongoose),
