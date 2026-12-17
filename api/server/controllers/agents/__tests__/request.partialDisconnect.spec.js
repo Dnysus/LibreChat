@@ -51,6 +51,7 @@ jest.mock('@librechat/data-schemas', () => ({
 }));
 
 jest.mock('@librechat/api', () => ({
+  classifyTurnFailure: jest.requireActual('@librechat/api').classifyTurnFailure,
   createScheduleDispatch: jest.requireActual('@librechat/api').createScheduleDispatch,
   createFixedOccurrenceWriter: jest.requireActual('@librechat/api').createFixedOccurrenceWriter,
   admitFixedOccurrence: jest.requireActual('@librechat/api').admitFixedOccurrence,
@@ -70,6 +71,11 @@ jest.mock('@librechat/api', () => ({
     jest.requireActual('@librechat/api').describeCreatedTurn(...args),
   admitTurnTitle: (...args) => jest.requireActual('@librechat/api').admitTurnTitle(...args),
   savePrivateTextMessage: (save, _req, ...args) => save(...args),
+  authorizeAssistantFailureContent: (...args) =>
+    jest.requireActual('@librechat/api').authorizeAssistantFailureContent(...args),
+  persistPausedUserMessage: (...args) =>
+    jest.requireActual('@librechat/api').persistPausedUserMessage(...args),
+  saveTerminalUserMessage: ({ saveMessage }, _req, _edited, ...args) => saveMessage(...args),
   getTurnSaveMetadata: jest.requireActual('@librechat/api').getTurnSaveMetadata,
   savePrivateTextErrorTurn: (...args) =>
     jest.requireActual('@librechat/api').savePrivateTextErrorTurn(...args),
@@ -120,6 +126,7 @@ jest.mock('@librechat/api', () => ({
   ensureEventTurnConversation: jest.requireActual('@librechat/api').ensureEventTurnConversation,
   getInitializedAgentJobMetadata:
     jest.requireActual('@librechat/api').getInitializedAgentJobMetadata,
+  getStartedCodeApprovalMode: jest.requireActual('@librechat/api').getStartedCodeApprovalMode,
   persistEventTurnSnapshot: jest.requireActual('@librechat/api').persistEventTurnSnapshot,
   shouldPersistEventInitializationError:
     jest.requireActual('@librechat/api').shouldPersistEventInitializationError,
@@ -151,7 +158,6 @@ jest.mock('@librechat/api', () => ({
   })),
   checkHandoffRequest: jest.requireActual('@librechat/api').checkHandoffRequest,
   beginOrdinaryTurn: jest.requireActual('@librechat/api').beginOrdinaryTurn,
-  prepareBoundedSteerTurn: jest.requireActual('@librechat/api').prepareBoundedSteerTurn,
   sendEarlyGenerationStarted: jest.requireActual('@librechat/api').sendEarlyGenerationStarted,
   createHandoffTurn: jest.requireActual('@librechat/api').createHandoffTurn,
   handoffFailureWriter: (...args) =>

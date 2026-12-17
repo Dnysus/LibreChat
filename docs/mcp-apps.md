@@ -291,7 +291,7 @@ node --test e2e/mcp-apps/server.test.mjs
 node e2e/mcp-apps/run.mjs
 ```
 
-The Playwright E2E workflow runs these checks on eligible pull requests (including same-repository bot branches, but not untrusted external forks), the nightly schedule, and manual dispatch, regardless of codegraph selection. Its required `e2e` gate fails if this dedicated job fails. The runner verifies that enabled, disabled, omitted-policy, and quota phases each executed passing browser tests; a successful Playwright exit with only skipped tests does not pass. CI uploads separate reports for each phase and preserves failing traces and screenshots.
+The Playwright E2E workflow runs these checks on eligible pull requests (including same-repository bot branches, but not untrusted external forks), the nightly schedule, and manual dispatch. Its required `e2e` gate fails if this dedicated job fails. The runner verifies that enabled, disabled, omitted-policy, and quota phases each executed passing browser tests; a successful Playwright exit with only skipped tests does not pass. CI uploads separate reports for each phase and preserves failing traces and screenshots.
 
 The runner builds the client with the chat at `http://127.0.0.1:3080` and the Sandbox Proxy at
 `http://localhost:3080`. Those URLs reach the same disposable LibreChat process but have distinct
@@ -325,3 +325,5 @@ The official SDK supplies the MCP server, browser `App`, `AppBridge`, and transp
 LibreChat owns authentication, same-server authorization, persistence, placement, and sandbox
 policy. Its inner frame deliberately retains an opaque origin plus nonce/heartbeat liveness; this is
 a documented host design beyond the basic official example and is covered by the browser fixture.
+
+When rolling out the document-bound bridge, upgrade every replica serving the dedicated sandbox URL before serving the new client. The client rejects older sandbox proxies that do not advertise the document port.

@@ -10,7 +10,6 @@ const {
   extractFileContext,
   getReferencedQuotes,
   applyTurnDelivery,
-  sendTurnCompletion,
   encodeAndFormatAudios,
   encodeAndFormatVideos,
   getTransactionsConfig,
@@ -26,6 +25,7 @@ const {
   withoutUnsentFiles,
   isModelBoundAttachmentFile,
   isToolOwnedAttachment,
+  partitionRequestAttachments,
   withBalanceReservations,
   findCheckpointSummaryPart,
   getSummaryPartText,
@@ -1030,7 +1030,7 @@ class BaseClient {
         await balanceReservations.track(balanceAdmission);
       }
 
-      completionResult = await sendTurnCompletion(this, payload, opts);
+      completionResult = await this.sendCompletion(payload, opts);
     } catch (error) {
       rejectPrivateTextAdmission(this.options.req);
       if (userMessagePersistence?.isPending()) {
@@ -1896,7 +1896,13 @@ class BaseClient {
     const attachmentsProcessed =
       this.options.attachments && !(this.options.attachments instanceof Promise);
     if (attachmentsProcessed) {
-      for (const attachment of this.options.attachments) {
+      /* A file the code environment primes again keeps its context in the message that carries
+       * it; only files this request names move to the current message. */
+      const { named } = partitionRequestAttachments(
+        this.options.attachments,
+        this.options.currentRequestAttachments,
+      );
+      for (const attachment of named) {
         if (attachment?.file_id) {
           contextSeen.add(attachment.file_id);
         }

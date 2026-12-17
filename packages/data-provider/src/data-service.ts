@@ -74,6 +74,13 @@ import type {
   ChannelConsentView,
 } from './types/channelIdentity';
 import type {
+  ChannelProviderLinksPage,
+  ChannelLinkProvider,
+  ChannelLinksRevoked,
+  ChannelLinksSummary,
+  ChannelLinkRevoked,
+} from './types/providerLinks';
+import type {
   ResponseReviewView,
   ResponseCancelReceipt,
   ResponseReviewDecision,
@@ -332,6 +339,17 @@ export function configureDiscordApplication(
 ): Promise<DiscordApplicationSummary> {
   return request.put(endpoints.discordApplications(), input);
 }
+export function removeDiscordApplication(
+  applicationId: string,
+  revision: string,
+): Promise<{ applicationId: string }> {
+  return request.deleteWithOptions(
+    endpoints.discordApplications() + '/' + encodeURIComponent(applicationId),
+    {
+      data: { revision },
+    },
+  );
+}
 export function getDiscordCommands(
   applicationId: string,
   revision: string,
@@ -399,6 +417,11 @@ export function connectDiscordGuild(input: {
   return request.post(endpoints.discordConnect(), input);
 }
 
+/** Ends an authorization the browser never opened, so its flow and cookie go now. */
+export function cancelDiscordConnect(flowId: string): Promise<void> {
+  return request.delete(endpoints.discordAttempt(flowId));
+}
+
 export function connectSlackWorkspace(
   workspaceId?: string,
   appId?: string,
@@ -434,6 +457,41 @@ export const channelIdentityClient: ChannelIdentityClient = {
       { data: { revision } },
     ),
 };
+
+export function getChannelLinksSummary(): Promise<ChannelLinksSummary> {
+  return request.get(endpoints.channelLinksSummary());
+}
+
+export function getChannelProviderLinks(
+  provider: ChannelLinkProvider,
+  cursor?: string,
+  limit?: number,
+): Promise<ChannelProviderLinksPage> {
+  const query = new URLSearchParams();
+  if (cursor) query.set('cursor', cursor);
+  if (limit != null) query.set('limit', String(limit));
+  const search = query.toString();
+  return request.get(endpoints.channelProviderLinks(provider) + (search ? '?' + search : ''));
+}
+
+export function revokeChannelProviderLink(
+  provider: ChannelLinkProvider,
+  linkId: string,
+  revision: string,
+): Promise<ChannelLinkRevoked> {
+  return request.deleteWithOptions(endpoints.channelProviderLinks(provider, linkId), {
+    data: { revision },
+  });
+}
+
+export function revokeChannelProviderLinks(
+  provider: ChannelLinkProvider,
+  expectedActiveCount: number,
+): Promise<ChannelLinksRevoked> {
+  return request.deleteWithOptions(endpoints.channelProviderLinks(provider), {
+    data: { expectedActiveCount },
+  });
+}
 
 function insightsQuery(params: TInsightsConversationsParams): string {
   const query = new URLSearchParams();

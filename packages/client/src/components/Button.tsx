@@ -16,6 +16,7 @@ type ButtonVariantOptions =
         | 'submit'
         | 'outline'
         | 'outline-toggle'
+        | 'outline-tray'
         | 'floating'
         | 'choice'
         | 'subtle'
@@ -80,6 +81,7 @@ type ButtonVariantOptions =
         | 'auth-action'
         | 'wide'
         | 'snug'
+        | 'snug-xs'
         | 'bare'
         | 'bare-xs'
         | 'theme'
@@ -138,6 +140,10 @@ const buttonVariantRecipe = cva(
          *  consistent with neighboring toolbar controls (`FilterInput`, sibling buttons). */
         'outline-toggle':
           'text-text-primary border border-border-control bg-transparent transition-none hover:bg-surface-hover hover:active:bg-surface-pressed hover:text-text-primary aria-pressed:border-border-heavy aria-pressed:bg-surface-active-alt aria-pressed:hover:bg-surface-active-alt disabled:opacity-100 disabled:text-text-primary/50',
+        /** `outline-toggle` set on a tray's secondary fill, such as an approval decision: the
+         *  control outline matches that fill in dark themes, so this one takes the medium border. */
+        'outline-tray':
+          'text-text-primary border border-border-medium bg-transparent transition-none hover:bg-surface-hover hover:active:bg-surface-pressed hover:text-text-primary aria-pressed:border-border-heavy aria-pressed:bg-surface-active-alt aria-pressed:hover:bg-surface-active-alt disabled:opacity-100 disabled:text-text-primary/50',
         /**
          * A selectable answer inside a question card. `outline` is wrong here:
          * its `border-light` edge measures ~1.2:1 against the panel these sit
@@ -352,7 +358,7 @@ const buttonVariantRecipe = cva(
          *  is a launcher that opens something, and keeps the outline. `data-split` squares its end
          *  where a second control, such as a mode menu, continues the same pill. */
         'composer-tool':
-          'gap-1.5 rounded-theme-control data-[split]:rounded-e-none border border-border-medium bg-transparent text-sm font-normal text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:ring-offset-0 aria-expanded:bg-surface-hover aria-expanded:text-text-primary aria-pressed:border-transparent aria-pressed:bg-accent-primary/15 aria-pressed:text-accent-primary aria-pressed:hover:bg-accent-primary/25 aria-pressed:hover:text-accent-primary',
+          'gap-1.5 rounded-theme-control data-[split]:rounded-e-none border border-border-medium bg-transparent text-sm font-normal text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:ring-offset-0 aria-expanded:bg-surface-hover aria-expanded:text-text-primary aria-pressed:border-transparent aria-pressed:bg-accent-primary/15 aria-pressed:text-accent-primary-hover aria-pressed:hover:bg-accent-primary/25 aria-pressed:hover:text-accent-primary-hover',
         /** An invisible target laid over a custom-drawn control, such as a stop on a slider rail:
          *  it draws only its focus ring, inside its own box. */
         'hit-area':
@@ -385,6 +391,9 @@ const buttonVariantRecipe = cva(
         wide: 'h-theme-button px-8',
         /** Default height with a snug pad, for a text action that sits close to its neighbors. */
         snug: 'h-theme-button p-1',
+        /** The `xs` height and text with a snug pad, for a text action set among a list's icon
+         *  columns, such as a section's Show all, so its fill stays clear of the column before them. */
+        'snug-xs': 'h-theme-button-xs rounded-md px-1 text-xs',
         /** Sized by its own text with no pad, for an action set inside a sentence. */
         bare: 'h-auto p-0',
         /** `bare` at the small text size with a tight gap, for an inline toggle beside its glyph

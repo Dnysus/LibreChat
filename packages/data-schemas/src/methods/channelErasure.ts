@@ -8,9 +8,12 @@ import { createApplicationModel } from '~/models/discord/application';
 import { createSlackInstallModel } from '~/models/slackWorkspace';
 import { createSlackThreadRouteModel } from '~/models/slackRoute';
 import { createDiscordInstallModel } from '~/models/discord/flow';
+import { createDiscordProofModel } from '~/models/discord/proof';
 import { createAgentApiKeyModel } from '~/models/agentApiKey';
 import { createBindingModel } from '~/models/discord/binding';
 import { createConsentModel } from '~/models/discord/consent';
+import { eraseDiscordInboxPayloads } from './discord/removal';
+import { finishDiscordTransfer } from './discord/application';
 import { createAgentChannelModel } from '~/models/channel';
 import { createGuildModel } from '~/models/discord/guild';
 import { createIndexesWithRetry } from '~/utils/retry';
@@ -29,59 +32,105 @@ export async function eraseChannelPersistenceForUser(
   owner: ResponseOwner,
   options: Pick<Partial<ChannelStorageConfig>, 'erasureBatchSize'> = {},
 ): Promise<void> {
-  resolveChannelErasureConfig(options);
-  await createApplicationModel(mongoose).deleteMany({
-    createdBy: owner.userId,
-    tenantId: owner.tenantId || { $in: [null, ''] },
-  });
-  const consents = createConsentModel(mongoose);
+  const { erasureBatchSize: size } = resolveChannelErasureConfig(options);
   const scope = { tenantId: owner.tenantId || { $in: [null, ''] } };
-  async function purgeConsent(
+  const applications = createApplicationModel(mongoose);
+  // A takeover still moving rows finishes first, so the sweeps below reach only rows still theirs.
+  const moving = await applications
+    .find({ ...scope, movedFrom: { $exists: true } })
+    .read('primary')
+    .lean();
+  for (const row of moving) await finishDiscordTransfer(mongoose, row);
+  const created = { ...scope, createdBy: owner.userId };
+  const applicationIds = (await applications.find(created).select('_id').lean()).map(
+    (row) => row._id,
+  );
+  // Queued prompts and prepared answers go first, so a retried erasure still finds their apps.
+  await eraseDiscordInboxPayloads(mongoose, { ...scope, applicationIds });
+  await applications.deleteMany(created);
+  const consents = createConsentModel(mongoose);
+  /** Deletes exact read snapshots per batch; a row whose revision moved is read again. */
+  async function sweep<T>(
+    read: () => Promise<T[]>,
+    remove: (rows: T[]) => Promise<number>,
+  ): Promise<void> {
+    let stalled: string | undefined;
+    for (;;) {
+      const rows = await read();
+      if (!rows.length) return;
+      const seen = JSON.stringify(rows);
+      if (seen === stalled) throw new Error('Discord erasure made no progress');
+      stalled = (await remove(rows)) ? undefined : seen;
+    }
+  }
+  function purgeConsent(
     filter:
       | { userId: string }
-      | { installationId: string }
+      | { installationId: { $in: string[] } }
       | { installationOwner: string }
       | { applicationOwner: string },
   ) {
     const key = { ...scope, ...filter };
-    for (;;) {
-      const row = await consents
-        .findOne(key)
-        .select('_id revision installationId')
-        .read('primary')
-        .lean();
-      if (!row) return;
-      await consents.deleteOne(
-        { ...key, _id: row._id, revision: row.revision, installationId: row.installationId },
-        { writeConcern: { w: 'majority', j: true } },
-      );
-    }
+    return sweep(
+      () =>
+        consents
+          .find(key)
+          .select('_id revision installationId')
+          .sort({ _id: 1 })
+          .limit(size)
+          .read('primary')
+          .lean(),
+      async (rows) => {
+        const result = await consents.deleteMany(
+          {
+            ...key,
+            $or: rows.map(({ _id, revision, installationId }) => ({
+              _id,
+              revision,
+              installationId,
+            })),
+          },
+          { writeConcern: { w: 'majority', j: true } },
+        );
+        return result.deletedCount;
+      },
+    );
   }
   await purgeConsent({ userId: owner.userId });
   await purgeConsent({ applicationOwner: owner.userId });
   await purgeConsent({ installationOwner: owner.userId });
   const guilds = createGuildModel(mongoose);
-  const guildOwner = {
-    tenantId: owner.tenantId || { $in: [null, ''] },
-    $or: [{ createdBy: owner.userId }, { applicationOwner: owner.userId }],
-  };
-  for (;;) {
-    const row = await guilds
-      .findOne(guildOwner)
-      .select('_id generation revision')
-      .read('primary')
-      .lean();
-    if (!row) break;
-    // Keep the grant as the resume cursor until its dependent consents have been removed.
-    await purgeConsent({ installationId: row._id });
-    await guilds.deleteOne({
-      ...guildOwner,
-      _id: row._id,
-      generation: row.generation,
-      revision: row.revision,
-    });
-  }
+  const tenant = owner.tenantId || { $in: [null, ''] };
+  const owned = { $or: [{ createdBy: owner.userId }, { applicationOwner: owner.userId }] };
+  await sweep(
+    () =>
+      guilds
+        .find({ tenantId: tenant, ...owned })
+        .select('_id generation revision')
+        .sort({ _id: 1 })
+        .limit(size)
+        .read('primary')
+        .lean(),
+    async (rows) => {
+      // Keep the grants as the resume cursor until their dependent consents have been removed.
+      await purgeConsent({ installationId: { $in: rows.map((row) => row._id) } });
+      const result = await guilds.deleteMany({
+        tenantId: tenant,
+        $and: [
+          owned,
+          {
+            $or: rows.map(({ _id, generation, revision }) => ({ _id, generation, revision })),
+          },
+        ],
+      });
+      return result.deletedCount;
+    },
+  );
   await createDiscordInstallModel(mongoose).deleteMany({
+    userId: owner.userId,
+    tenantId: owner.tenantId || { $in: [null, ''] },
+  });
+  await createDiscordProofModel(mongoose).deleteMany({
     userId: owner.userId,
     tenantId: owner.tenantId || { $in: [null, ''] },
   });
