@@ -16,7 +16,7 @@ services:
       start_period: 10s
       retries: 12
   mongodb-init:
-    image: mongo:9.0.4
+    image: mongo:9.0.9
     restart: 'no'
     depends_on:
       mongodb:
