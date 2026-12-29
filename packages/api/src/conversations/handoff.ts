@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
-import { ForkOptions, isEphemeralAgentId } from 'librechat-data-provider';
+import {
+  ForkOptions,
+  isEphemeralAgentId,
+  DEFAULT_HANDOFF_RECEIPT_DAYS,
+} from 'librechat-data-provider';
 import type {
   HandoffForkFact,
   HandoffIntent,
@@ -11,6 +15,7 @@ import type { TerminalJobClaim } from '~/stream/GenerationJobManager';
 import type { createNativeFork } from './fork';
 import type { GenerationJob } from '~/types';
 import { getSafeErrorMetadata } from '~/utils/errors';
+import { isTriggered } from '~/agents/chat/origin';
 import { isEnabled } from '~/utils/common';
 
 type HandoffTurn = Parameters<HandoffStore['bind']>[3];
@@ -20,15 +25,25 @@ type Draft = Omit<HandoffIntent, 'inputDigest'> & { input: string };
 type Refused = { status: 'denied'; freshProposal?: true } | { status: 'unconfirmed' };
 type Copied = { status: 'copied'; fact: HandoffForkFact };
 type Result = Refused | Copied;
-type Replay = Copied & { admission?: never; targetAgent?: never };
+type Replay = Copied & { confirmed?: never; targetAgent?: never };
 type Attempt =
   | Refused
   | (Copied & ({ acknowledged: false } | { acknowledged: true; targetAgent: string }));
-type Prepared = Refused | Replay | (Copied & { targetAgent: string; admission: HandoffAdmission });
+type Prepared = Refused | Replay | (Copied & { targetAgent: string; confirmed: ConfirmedHandoff });
 type Receipt = { id: string; settle(turn: HandoffTurn): Promise<void> };
 type Publication = { persistenceFailed: boolean; publicationFenced?: true };
 type Claim = Pick<TerminalJobClaim, 'streamId' | 'createdAt' | 'status'>;
 type Logger = { error(message: string, metadata: object): void };
+
+/** A copy that was just made for a confirmed proposal, whose one first turn may still start. */
+export interface ConfirmedHandoff {
+  id: string;
+  conversationId: string;
+  parentMessageId: string;
+  /** Of the input as it was approved, and of the text its turn sends, which can be redacted. */
+  inputDigest: string;
+  textDigest: string;
+}
 
 /** Server-only capability. Never construct it from a chat request body. */
 export interface HandoffAdmission {
@@ -63,7 +78,6 @@ type Shape = {
     recoverySteerId?: string;
     endpointOption?: { endpoint?: string };
   };
-  _isAgentTrigger?: boolean;
 };
 
 export function checkHandoffRequest(
@@ -75,7 +89,7 @@ export function checkHandoffRequest(
   const body = req.body;
   if (
     scheduled ||
-    req._isAgentTrigger ||
+    isTriggered(req) ||
     body.endpointOption?.endpoint !== 'agents' ||
     !body.conversationId ||
     body.conversationId === 'new' ||
@@ -358,13 +372,20 @@ interface Ports {
   authorize(scope: HandoffScope, intent: HandoffIntent): Promise<Options | false>;
   fork: Fork;
   logger: { error(message: string, metadata: object): void };
+  /** How long the receipt of a copied chat stays readable. */
+  receiptDays?: number;
 }
+
+const DAY_MS = 24 * 60 * 60_000;
 
 interface Handoff {
   /** Issue from an already-authorized server selection. Copy and replay require fresh authority. */
   issue(scope: HandoffScope, draft: Draft): Promise<{ id: string }>;
   copy(scope: HandoffScope, id: string, input: string): Promise<Result>;
-  prepare(scope: HandoffScope, id: string, input: string): Promise<Prepared>;
+  /** `text` is what the first turn sends, where that differs from the approved input. */
+  prepare(scope: HandoffScope, id: string, input: string, text?: string): Promise<Prepared>;
+  /** Lets one turn start on the copy, in the process that executes it. */
+  admit(scope: HandoffScope, confirmed: ConfirmedHandoff): HandoffAdmission;
 }
 
 function digest(input: string): string {
@@ -376,7 +397,13 @@ function active(intent: HandoffIntent): boolean {
 }
 
 /** Does not admit, enqueue or start a turn, including on replay. */
-export function createSessionHandoff({ store, authorize, fork, logger }: Ports): Handoff {
+export function createSessionHandoff({
+  store,
+  authorize,
+  fork,
+  logger,
+  receiptDays = DEFAULT_HANDOFF_RECEIPT_DAYS,
+}: Ports): Handoff {
   async function copy(principal: HandoffScope, id: string, input: string): Promise<Attempt> {
     const scope = { ...principal };
     try {
@@ -411,7 +438,10 @@ export function createSessionHandoff({ store, authorize, fork, logger }: Ports):
       if (
         result.status !== 'copied' ||
         result.anchor.sourceMessageId !== anchor ||
-        !(await store.record(scope, id, claim, result))
+        !(await store.record(scope, id, claim, result, {
+          deadline: intent.expiresAt,
+          keepUntil: new Date(Date.now() + receiptDays * DAY_MS),
+        }))
       ) {
         return { status: 'unconfirmed' };
       }
@@ -460,68 +490,74 @@ export function createSessionHandoff({ store, authorize, fork, logger }: Ports):
         ? { status: 'copied', fact: result.fact }
         : { status: result.status };
     },
-    async prepare(scope, id, input) {
-      const owner = { ...scope };
-      const attempt = await copy(owner, id, input);
+    async prepare(scope, id, input, text = input) {
+      const attempt = await copy(scope, id, input);
       if (attempt.status !== 'copied') return attempt;
       const result = { status: 'copied', fact: attempt.fact } as const;
       // Reading a recorded copy never authorizes a fresh generation.
       if (!attempt.acknowledged) return result;
-      const {
-        conversationId,
-        anchor: { messageId },
-      } = result.fact;
-      const confirmedDigest = digest(input);
+      const { conversationId, anchor } = result.fact;
       return {
         ...result,
         targetAgent: attempt.targetAgent,
-        admission: {
-          async bind(principal, text, resolved, signal) {
-            const turn = { ...resolved };
-            if (
-              signal.aborted ||
-              principal.userId !== owner.userId ||
-              principal.tenantId !== owner.tenantId ||
-              turn.conversationId !== conversationId ||
-              turn.parentMessageId !== messageId ||
-              typeof text !== 'string' ||
-              digest(text) !== confirmedDigest
-            ) {
-              throw notAdmitted();
-            }
-            try {
-              const entry = await store.read(owner, id);
-              if (entry?.fact?.conversationId === conversationId && entry.admission == null) {
-                const { intent } = entry;
-                const allowed = async () =>
-                  (await authorize(owner, structuredClone(intent))) &&
-                  active(intent) &&
-                  !signal.aborted;
-                if (
-                  intent.targetAgent === turn.agentId &&
-                  (await allowed()) &&
-                  (await store.bind(owner, id, confirmedDigest, turn)) &&
-                  (await allowed())
-                ) {
-                  return {
-                    id,
-                    async settle(completed) {
-                      if (
-                        !(Object.keys(turn) as (keyof HandoffTurn)[]).every(
-                          (key) => turn[key] === completed[key],
-                        )
-                      )
-                        return;
-                      await settleReceipt(store, owner, id, turn, logger);
-                    },
-                  };
-                }
-              }
-            } catch (error) {
-              logger.error('Session handoff admission not confirmed', getSafeErrorMetadata(error));
-            }
+        confirmed: {
+          id,
+          conversationId,
+          parentMessageId: anchor.messageId,
+          inputDigest: digest(input),
+          textDigest: digest(text),
+        },
+      };
+    },
+    admit(scope, confirmed) {
+      const owner = { ...scope };
+      const { id, conversationId, parentMessageId, inputDigest, textDigest } = confirmed;
+      return {
+        async bind(principal, text, resolved, signal) {
+          const turn = { ...resolved };
+          if (
+            signal.aborted ||
+            principal.userId !== owner.userId ||
+            principal.tenantId !== owner.tenantId ||
+            turn.conversationId !== conversationId ||
+            turn.parentMessageId !== parentMessageId ||
+            typeof text !== 'string' ||
+            digest(text) !== textDigest
+          ) {
             throw notAdmitted();
-          },
+          }
+          try {
+            const entry = await store.read(owner, id);
+            if (entry?.fact?.conversationId === conversationId && entry.admission == null) {
+              const { intent } = entry;
+              const allowed = async () =>
+                (await authorize(owner, structuredClone(intent))) &&
+                active(intent) &&
+                !signal.aborted;
+              if (
+                intent.targetAgent === turn.agentId &&
+                (await allowed()) &&
+                (await store.bind(owner, id, inputDigest, turn)) &&
+                (await allowed())
+              ) {
+                return {
+                  id,
+                  async settle(completed) {
+                    if (
+                      !(Object.keys(turn) as (keyof HandoffTurn)[]).every(
+                        (key) => turn[key] === completed[key],
+                      )
+                    )
+                      return;
+                    await settleReceipt(store, owner, id, turn, logger);
+                  },
+                };
+              }
+            }
+          } catch (error) {
+            logger.error('Session handoff admission not confirmed', getSafeErrorMetadata(error));
+          }
+          throw notAdmitted();
         },
       };
     },

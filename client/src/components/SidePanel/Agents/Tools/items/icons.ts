@@ -14,6 +14,9 @@ import {
   Network,
   Waypoints,
   Bot,
+  Shapes,
+  CalendarClock,
+  Rss,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { AgentItem } from './types';
@@ -65,6 +68,18 @@ const BUILTIN_ICONS: Record<string, ItemIcon> = {
   agent_builder: {
     Icon: Bot,
     colorClass: 'bg-series-2/15 text-series-2',
+  },
+  artifact_tools: {
+    Icon: Shapes,
+    colorClass: 'bg-series-6/15 text-series-6',
+  },
+  schedule: {
+    Icon: CalendarClock,
+    colorClass: 'bg-series-5/15 text-series-5',
+  },
+  subscribe: {
+    Icon: Rss,
+    colorClass: 'bg-series-4/15 text-series-4',
   },
 };
 

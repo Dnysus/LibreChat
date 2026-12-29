@@ -7,8 +7,6 @@ import {
   ErrorTypes,
   Permissions,
   ResourceType,
-  AccessRoleIds,
-  PrincipalType,
   EModelEndpoint,
   PermissionTypes,
   AgentCapabilities,
@@ -37,6 +35,7 @@ import type { InstructionsPromptLinkErrorResponse } from './instructions/errors'
 import type { AgentManagementProjectionSource } from './management';
 import type { AgentCodeEnvironmentError } from './workspace';
 import type { AgentToolFilterDeps } from './attachable';
+import type { GrantPermission } from './host/own';
 import {
   validateStatefulCodeEnvironment,
   agentCodeEnvironmentErrorResponse,
@@ -63,18 +62,26 @@ import { getSafeErrorText } from '~/utils/errors';
 import { applySdkAgentBindingWrite } from './sdk';
 import { agentCreateSchema } from './validation';
 import { replaceEdgeSourceId } from './edges';
+import { grantOwner } from './host/own';
 
 /** Saved agents an agent definition references, split by why each one is refused. */
 export interface AgentReferenceCheck {
   missing: string[];
   unauthorized: string[];
+  /** Agents on a runtime of their own that cannot take this place. */
+  runtime?: string[];
+  /** Agents on a runtime of their own in a team of subagents, where only our models take turns. */
+  team?: string[];
 }
 
 export type AgentReferenceErrorCode =
   | 'edge_agents_missing'
   | 'edge_agents_forbidden'
+  | 'edge_agents_runtime'
   | 'subagent_agents_missing'
-  | 'subagent_agents_forbidden';
+  | 'subagent_agents_forbidden'
+  | 'subagent_agents_runtime'
+  | 'subagent_agents_team';
 
 export interface AgentReferenceError {
   code: AgentReferenceErrorCode;
@@ -93,6 +100,10 @@ const AGENT_REFERENCE_ERRORS: Record<
     status: 403,
     message: 'You do not have access to one or more agents referenced in edges',
   },
+  edge_agents_runtime: {
+    status: 400,
+    message: 'Agents that run on a runtime of their own cannot be part of handoffs',
+  },
   subagent_agents_missing: {
     status: 400,
     message: 'One or more agents referenced in subagents do not exist',
@@ -101,18 +112,33 @@ const AGENT_REFERENCE_ERRORS: Record<
     status: 403,
     message: 'You do not have access to one or more agents referenced in subagents',
   },
+  subagent_agents_runtime: {
+    status: 400,
+    message:
+      'Agents that run on a runtime of their own can be subagents only when it is a configured A2A agent',
+  },
+  subagent_agents_team: {
+    status: 400,
+    message: 'Agents that run on a runtime of their own cannot be part of a team of subagents',
+  },
 };
 
-/** Missing references are reported before inaccessible ones. Returns `null` when all resolve. */
+/** Missing references come first, then inaccessible ones, then runtimes. Returns `null` when all resolve. */
 export function getAgentReferenceError(
   kind: 'edge' | 'subagent',
-  { missing, unauthorized }: AgentReferenceCheck,
+  { missing, unauthorized, runtime = [], team = [] }: AgentReferenceCheck,
 ): AgentReferenceError | null {
   if (missing.length > 0) {
     return { code: `${kind}_agents_missing`, details: { agent_ids: missing } };
   }
   if (unauthorized.length > 0) {
     return { code: `${kind}_agents_forbidden`, details: { agent_ids: unauthorized } };
+  }
+  if (runtime.length > 0) {
+    return { code: `${kind}_agents_runtime`, details: { agent_ids: runtime } };
+  }
+  if (team.length > 0) {
+    return { code: 'subagent_agents_team', details: { agent_ids: team } };
   }
   return null;
 }
@@ -183,16 +209,6 @@ export type CreateAgentResult =
   | { ok: true; value: CreatedAgent }
   | { ok: false; error: CreateAgentError };
 
-/** Grant input accepted by `PermissionService.grantPermission`. */
-export interface CreateAgentGrant {
-  principalType: PrincipalType;
-  principalId: string;
-  resourceType: ResourceType;
-  resourceId: string;
-  accessRoleId: AccessRoleIds;
-  grantedBy: string;
-}
-
 /** Request-bound collaborators supplied by the caller; this module reads no app state. */
 export interface CreateAgentDeps extends AgentToolFilterDeps {
   /** Saves the agent; the caller adapts the stored record with `toCreatedAgent`. */
@@ -222,7 +238,7 @@ export interface CreateAgentDeps extends AgentToolFilterDeps {
     allowedMissingIds: Set<string>,
   ) => Promise<AgentReferenceCheck | null>;
   instructionsPromptAccess: Pick<InstructionsPromptAccess, 'validateLinkWrite'>;
-  grantPermission: (grant: CreateAgentGrant) => Promise<unknown>;
+  grantPermission: GrantPermission;
 }
 
 export interface CreateAgentContext {
@@ -230,6 +246,12 @@ export interface CreateAgentContext {
   config?: AppConfig;
   /** Forwarded to the linked-prompt check so its role lookup reuses the request cache. */
   request?: InstructionsPromptAccessRequest;
+  /**
+   * Server-owned fields merged over the validated record, never read from `input`: a caller that
+   * pre-allocates the agent's `_id` or marks it a Marketplace copy passes them here, and a retry
+   * lands on the same document.
+   */
+  fixed?: Record<string, unknown>;
   deps: CreateAgentDeps;
 }
 
@@ -245,27 +267,10 @@ export function isCodeInterpreterCapabilityEnabled(config: AppConfig | undefined
 async function grantOwnerPermissions(
   agent: CreatedAgent,
   userId: string,
-  grantPermission: CreateAgentDeps['grantPermission'],
+  grantPermission: GrantPermission,
 ): Promise<void> {
   try {
-    await Promise.all([
-      grantPermission({
-        principalType: PrincipalType.USER,
-        principalId: userId,
-        resourceType: ResourceType.AGENT,
-        resourceId: agent._id,
-        accessRoleId: AccessRoleIds.AGENT_OWNER,
-        grantedBy: userId,
-      }),
-      grantPermission({
-        principalType: PrincipalType.USER,
-        principalId: userId,
-        resourceType: ResourceType.REMOTE_AGENT,
-        resourceId: agent._id,
-        accessRoleId: AccessRoleIds.REMOTE_AGENT_OWNER,
-        grantedBy: userId,
-      }),
-    ]);
+    await grantOwner(grantPermission, { type: ResourceType.AGENT, id: agent._id, userId });
     logger.debug(`[createAgent] Granted owner permissions to user ${userId} for agent ${agent.id}`);
   } catch (permissionError) {
     logger.error(
@@ -413,6 +418,7 @@ async function runCreateAgent(input: unknown, ctx: CreateAgentContext): Promise<
     ...agentRecord,
     author: user.id,
     tools: authorizedTools,
+    ...ctx.fixed,
   };
   if (hasMCPTools) {
     persisted.mcpServerNames = Array.from(resolvedServerNames);
@@ -420,12 +426,15 @@ async function runCreateAgent(input: unknown, ctx: CreateAgentContext): Promise<
   }
 
   const agent = await deps.createAgent(persisted);
-  await grantOwnerPermissions(agent, user.id, deps.grantPermission);
+  // The marketplace installer owns both grants under its lease, including the first attempt.
+  if (ctx.fixed?.marketplace == null) {
+    await grantOwnerPermissions(agent, user.id, deps.grantPermission);
+  }
   return { ok: true, value: agent };
 }
 
 /**
- * Validates, authorizes and saves a new agent for `ctx.user`, then grants the owner roles.
+ * Validates, authorizes and saves a new agent for `ctx.user`, then grants owner roles for ordinary creates.
  * The caller checks the AGENTS CREATE role permission first. Expected refusals return
  * `ok: false` with a stable code; persistence and provider failures throw.
  * Normalizes `input.tool_resources` in place before validation; it does not copy the input.
@@ -456,8 +465,11 @@ export function createAgentErrorResponse(error: CreateAgentError): {
       return { status: error.details.status, body: error.details.body };
     case 'edge_agents_missing':
     case 'edge_agents_forbidden':
+    case 'edge_agents_runtime':
     case 'subagent_agents_missing':
     case 'subagent_agents_forbidden':
+    case 'subagent_agents_runtime':
+    case 'subagent_agents_team':
       return agentReferenceErrorResponse(error);
     case ErrorTypes.CONTENT_FILTER_BLOCK:
     case 'content_filter_uninspectable':

@@ -1,4 +1,6 @@
 import type {
+  PluginNote,
+  TImageEdit,
   TFeedbackRating,
   TFeedbackTag,
   TReasoningOverride,
@@ -6,6 +8,7 @@ import type {
 } from 'librechat-data-provider';
 import type { Document } from 'mongoose';
 import type { IAgentEventActorContextMeta } from './convo';
+import type { IContextEntry } from './context';
 
 export type SubagentTaskControlAction =
   | 'steer'
@@ -78,6 +81,12 @@ export interface ISubagentTaskControlReceipt {
   messageTruncated?: boolean;
 }
 
+/** A stored file that a message names, and the place in its content that stands for it. */
+export interface FilePlace {
+  file_id: string;
+  part: number;
+}
+
 // @ts-ignore
 export interface IMessage extends Document {
   generationWriteEpoch?: number;
@@ -100,9 +109,16 @@ export interface IMessage extends Document {
   /** Owner-history projection only. */
   hasCheckpointSummary?: boolean;
   /** Authenticated ciphertext, available only through the owner-view read. */
+  chatCompletionReceipt?: Record<string, unknown>;
   privateText?: string;
+  /** Authenticated source envelope for owner-scoped Responses document continuations. */
+  responseFileReplay?: string;
   privacyRevision?: string;
   privateTextTokens?: string[];
+  /** Server-written context changes announced with this user message. */
+  contextUpdates?: IContextEntry[];
+  /** Server-written anchor of the segment that starts after this message's summary. */
+  contextAnchor?: IContextEntry[];
   isCreatedByUser: boolean;
   /** True when the complete stored row came from outside the model. */
   isUserSubmitted?: boolean;
@@ -140,6 +156,13 @@ export interface IMessage extends Document {
   };
   plugins?: unknown[];
   content?: unknown[];
+  /**
+   * Provider output items of this response, written by `saveMessage` and read only to replay
+   * the response as it was sent: the items of its tool rounds by tool call id (OpenAI Responses
+   * ids, status and encrypted reasoning), and the signed reasoning of its `think` parts by
+   * `think:<content index>` with a hash of the part's text.
+   */
+  providerItems?: Record<string, unknown>;
   iconURL?: string;
   addedConvo?: boolean;
   metadata?: Record<string, unknown>;
@@ -187,6 +210,10 @@ export interface IMessage extends Document {
   alwaysAppliedSkills?: string[];
   /** Verbatim excerpts the user quoted to reference on this turn. UI-only metadata for `MessageQuotes`. */
   quotes?: string[];
+  /** Server-written: what plugins told the model along with this message. */
+  pluginContext?: PluginNote[];
+  /** The area of an image this user turn asks to change. */
+  imageEdit?: TImageEdit;
   /** Request-scoped reasoning selection that produced this user turn. */
   reasoningOverride?: TReasoningOverride;
   expiredAt?: Date | null;

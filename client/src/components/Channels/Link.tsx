@@ -1,5 +1,4 @@
 import { useEffect, useId, useState, useRef } from 'react';
-import { MutationKeys, QueryKeys } from 'librechat-data-provider';
 import { CopyButton, useCopyCode } from '@librechat/chat/components';
 import { Alert, Button, Spinner, ThemeSelector } from '@librechat/client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -13,6 +12,12 @@ import {
   ChevronDown,
   ExternalLink,
 } from 'lucide-react';
+import {
+  MutationKeys,
+  QueryKeys,
+  isSlackConversationId,
+  sanitizeSlackActorHandle,
+} from 'librechat-data-provider';
 import type {
   ChannelIdentityClient,
   ChannelIdentityError,
@@ -21,6 +26,7 @@ import type {
 } from 'librechat-data-provider';
 import type { TranslationKeys } from '~/hooks';
 import { discordAuthorizeURL, withBasePath } from '~/utils/redirect';
+import { failedRead, useReload } from '~/utils/reload';
 import Logo from '~/components/Brand/Logo';
 import { useLocalize } from '~/hooks';
 import { cn } from '~/utils';
@@ -122,24 +128,29 @@ function OwnedLink({
     retry: false,
     cacheTime: 0,
   });
+  /** A failed reload leaves the page as it is, unless it says the ticket is gone. */
+  const failed = failedRead(preview);
+  const reload = useReload(preview);
   const accept = useMutation({
     mutationKey: [MutationKeys.channelLinkTicket, principalKey, id],
     cacheTime: 0,
     mutationFn: async () => {
-      if (
-        !mounted.current ||
-        !enabled ||
-        inFlight.current ||
-        preview.isFetching ||
-        preview.isError ||
-        !preview.data?.ok ||
-        !(preview.data.value.state === 'pending' || resumable(preview.data.value)) ||
-        preview.data.value.expiresAtMs <= Date.now()
-      )
+      const shown = preview.data;
+      if (!mounted.current || !enabled || inFlight.current || !shown?.ok)
         throw new Error('Channel link preview is unavailable');
       inFlight.current = true;
       try {
-        const result = await api.accept({ ticket, expectedRevision: preview.data.value.revision });
+        /* The button stays as it is through a reload, so a click waits for that answer. */
+        const latest = await reload();
+        if (
+          !mounted.current ||
+          !latest.ok ||
+          latest.value.revision !== shown.value.revision ||
+          !(latest.value.state === 'pending' || resumable(latest.value)) ||
+          latest.value.expiresAtMs <= Date.now()
+        )
+          throw new Error('Channel link preview is unavailable');
+        const result = await api.accept({ ticket, expectedRevision: shown.value.revision });
         if (result.ok && 'nextStep' in result.value && result.value.nextStep === 'oauth_redirect') {
           const target = discordAuthorizeURL(result.value.redirectUrl);
           if (!target) throw new Error('Invalid Discord authorization URL');
@@ -211,9 +222,23 @@ function OwnedLink({
     data?.state === 'revoked' ||
     data?.state === 'unavailable' ||
     (error != null && fatalErrors.includes(error));
-  let copy: (typeof pageCopy)[keyof typeof pageCopy] = pageCopy.pending;
+  const slackView = data && 'identity' in data ? data : undefined;
+  const slack = slackView?.identity;
+  const workspaceScoped = slackView?.scope === 'workspace';
+  const slackHandle = sanitizeSlackActorHandle(slackView?.actorHandle);
+  const actorName = slackHandle ? undefined : slackView?.actorName;
+  const emailMatches = slackView?.emailMatches;
+  let copy: { title: TranslationKeys; description: TranslationKeys } = pageCopy.pending;
   if (unusable) copy = pageCopy.unusable;
   else if (accepted || active) copy = pageCopy[data.state];
+  else if (workspaceScoped) {
+    copy = {
+      title: 'com_ui_channel_link_title',
+      description: slackView.hasPendingPrompt
+        ? 'com_ui_channel_link_workspace_description_replay'
+        : 'com_ui_channel_link_workspace_description',
+    };
+  }
   const linked = {
     title: 'com_ui_discord_link_result_title_linked' as const,
     description: 'com_ui_discord_link_result_linked' as const,
@@ -243,8 +268,17 @@ function OwnedLink({
   if (code) display = { title: 'com_ui_discord_pin_code', description: 'com_ui_discord_pin_ready' };
   let step: TranslationKeys = 'com_ui_channel_link_step_slack';
   if (discord) step = modal ? 'com_ui_discord_pin_step' : 'com_ui_discord_consent_step';
-  const slack = data && 'identity' in data ? data.identity : undefined;
-  const canReturnToSlack = slack && nextStep && !error && !preview.isError;
+  let confirmAlertKey: TranslationKeys = 'com_ui_channel_link_confirm_slack';
+  if (discord) confirmAlertKey = 'com_ui_discord_consent_confirm';
+  else if (slackView?.hasPendingPrompt)
+    confirmAlertKey = 'com_ui_channel_link_confirm_slack_replay';
+  let slackReturnHref: string | undefined;
+  if (slack) {
+    slackReturnHref = isSlackConversationId(slackView.originExternalChannelId)
+      ? `slack://channel?team=${encodeURIComponent(slack.teamId)}&id=${encodeURIComponent(slackView.originExternalChannelId)}`
+      : `slack://open?team=${encodeURIComponent(slack.teamId)}`;
+  }
+  const canReturnToSlack = Boolean(slackReturnHref) && nextStep && !error && !failed;
   const acceptFailed = accept.isError && (data?.state === 'pending' || discord);
   const reauthenticate = mutationError === 'reauthenticate';
   let verifyLabel: TranslationKeys = 'com_ui_channel_link_accept';
@@ -252,8 +286,7 @@ function OwnedLink({
   else if (proof?.authMode === 'oauth') verifyLabel = 'com_ui_discord_link_verify';
   else if (modal) verifyLabel = 'com_ui_discord_pin_approve';
   const retryable =
-    !reauthenticate &&
-    (preview.isError || acceptFailed || Boolean(mutationError) || error === 'changed');
+    !reauthenticate && (failed || acceptFailed || Boolean(mutationError) || error === 'changed');
 
   if (ticket && Boolean(principalKey) && enabled && preview.isLoading) {
     return (
@@ -370,6 +403,41 @@ function OwnedLink({
                     </p>
                   </div>
                 </div>
+                {slack && (
+                  <div className="flex items-center gap-3">
+                    <AtSign className="text-text-secondary size-4 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-text-secondary text-xs">
+                        {localize('com_ui_channel_link_slack_account')}
+                      </p>
+                      <p className="mt-0.5 text-sm font-medium [overflow-wrap:anywhere]">
+                        {localize('com_ui_channel_link_slack_identity', {
+                          0: slack.externalUserId,
+                          1: slack.teamId,
+                        })}
+                      </p>
+                      {actorName && (
+                        <p className="text-text-secondary mt-0.5 text-xs [overflow-wrap:anywhere]">
+                          {localize('com_ui_channel_link_slack_name', { 0: actorName })}
+                        </p>
+                      )}
+                      {emailMatches != null && (
+                        <p
+                          className={cn(
+                            'mt-0.5 text-xs',
+                            emailMatches ? 'text-text-secondary' : 'text-text-primary font-medium',
+                          )}
+                        >
+                          {localize(
+                            emailMatches
+                              ? 'com_ui_channel_link_slack_email_matches'
+                              : 'com_ui_channel_link_slack_email_differs',
+                          )}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
                 {proof && (
                   <div className="flex items-center gap-3">
                     <Hash className="text-text-secondary size-4 shrink-0" aria-hidden="true" />
@@ -396,7 +464,33 @@ function OwnedLink({
                     </div>
                   </div>
                 )}
-                {!unusable && slack && (
+                {!unusable && workspaceScoped && (
+                  <div className="flex items-center gap-3">
+                    <Hash className="text-text-secondary size-4 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-text-secondary text-xs">
+                        {localize('com_ui_channel_link_workspace')}
+                      </p>
+                      <p className="mt-0.5 text-sm font-medium [overflow-wrap:anywhere]">
+                        {slackView.workspaceName || localize('com_ui_channels_slack')}
+                      </p>
+                    </div>
+                  </div>
+                )}
+                {!unusable && slack && slackHandle && (
+                  <div className="flex items-center gap-3">
+                    <AtSign className="text-text-secondary size-4 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-text-secondary text-xs">
+                        {localize('com_ui_channel_link_handle')}
+                      </p>
+                      <p className="mt-0.5 text-sm font-medium [overflow-wrap:anywhere]">
+                        {'@' + slackHandle}
+                      </p>
+                    </div>
+                  </div>
+                )}
+                {!unusable && slack && !workspaceScoped && (
                   <div className="flex items-center gap-3">
                     <Bot className="text-text-secondary size-4 shrink-0" aria-hidden="true" />
                     <div className="min-w-0">
@@ -409,6 +503,9 @@ function OwnedLink({
                     </div>
                   </div>
                 )}
+                {slack && data?.state === 'pending' && (
+                  <Alert variant="warning">{localize('com_ui_channel_link_slack_caution')}</Alert>
+                )}
               </div>
             )}
 
@@ -418,7 +515,7 @@ function OwnedLink({
             {error && !(discord && (error === 'invalid_ticket' || error === 'expired')) && (
               <Alert variant="error">{localize(linkErrorKeys[error])}</Alert>
             )}
-            {(preview.isError || acceptFailed) && (
+            {(failed || acceptFailed) && (
               <Alert variant="error">{localize('com_ui_channel_link_error')}</Alert>
             )}
             {code && (
@@ -453,9 +550,7 @@ function OwnedLink({
             )}
             {accepted && !acceptFailed && !code && !resume && (
               <Alert variant="info" role="status">
-                {localize(
-                  discord ? 'com_ui_discord_consent_confirm' : 'com_ui_channel_link_confirm_slack',
-                )}
+                {localize(confirmAlertKey)}
               </Alert>
             )}
             {!discord && (data?.state === 'expired' || timedOut) && (
@@ -489,8 +584,7 @@ function OwnedLink({
                 className="w-full"
                 disabled={
                   !enabled ||
-                  preview.isFetching ||
-                  preview.isError ||
+                  failed ||
                   accept.isLoading ||
                   redirecting ||
                   Boolean(mutationError) ||
@@ -508,9 +602,9 @@ function OwnedLink({
                 {localize('com_auth_session_check_sign_in_again')}
               </Button>
             )}
-            {canReturnToSlack && (
+            {canReturnToSlack && slackReturnHref && (
               <Button asChild size="lg" className="w-full">
-                <a href={`slack://open?team=${encodeURIComponent(slack.teamId)}`}>
+                <a href={slackReturnHref}>
                   {localize('com_ui_channel_link_open_slack')}
                   <ExternalLink className="size-4" aria-hidden="true" />
                 </a>
@@ -526,7 +620,7 @@ function OwnedLink({
                 type="button"
                 variant="outline"
                 className="w-full"
-                disabled={!enabled || preview.isFetching || accept.isLoading}
+                disabled={!enabled || accept.isLoading}
                 onClick={() => {
                   accept.reset();
                   void preview.refetch();
@@ -556,10 +650,14 @@ function OwnedLink({
                       {slack.externalUserId}
                     </dd>
                   </div>
-                  <div>
-                    <dt>{localize('com_ui_channel_link_agent')}</dt>
-                    <dd className="text-text-primary mt-1 font-mono break-all">{slack.agentId}</dd>
-                  </div>
+                  {!workspaceScoped && (
+                    <div>
+                      <dt>{localize('com_ui_channel_link_agent')}</dt>
+                      <dd className="text-text-primary mt-1 font-mono break-all">
+                        {slack.agentId}
+                      </dd>
+                    </div>
+                  )}
                 </dl>
               </details>
             )}

@@ -1,9 +1,7 @@
-import { Sidebar, NewChatIcon, ActionIcon } from '@librechat/client';
-import { PanelLeftClose, PanelLeftOpen, SquarePen } from 'lucide-react';
+import { Sidebar, ActionIcon } from '@librechat/client';
+import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { ComponentType } from 'react';
-
-const articulatedIcons = [SquarePen];
 
 interface SidebarIconProps {
   icon: LucideIcon | ComponentType<{ className?: string }>;
@@ -18,26 +16,18 @@ export default function SidebarIcon({
   animation,
   enabled = true,
 }: SidebarIconProps) {
-  let Icon = icon;
+  let resolved = icon;
   if (animation === 'panel-left-open') {
-    Icon = PanelLeftOpen;
+    resolved = PanelLeftOpen;
   } else if (animation === 'panel-left-close' || icon === Sidebar) {
-    Icon = PanelLeftClose;
-  } else if (icon === NewChatIcon) {
-    Icon = SquarePen;
-  }
-  const articulatedIcon = articulatedIcons.find((candidate) => candidate === Icon);
-  if (articulatedIcon) {
-    return (
-      <ActionIcon
-        icon={articulatedIcon}
-        className={className}
-        aria-hidden="true"
-        motionEnabled={enabled}
-      />
-    );
+    resolved = PanelLeftClose;
   }
   return (
-    <Icon className={className} aria-hidden="true" data-icon-motion={enabled ? undefined : 'off'} />
+    <ActionIcon
+      icon={resolved as LucideIcon}
+      className={className}
+      aria-hidden="true"
+      motionEnabled={enabled}
+    />
   );
 }

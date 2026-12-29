@@ -1,4 +1,5 @@
 import { useState, useCallback, useEffect } from 'react';
+import { useAtomValue } from 'jotai';
 import { Constants } from 'librechat-data-provider';
 import { cn, useLocalize } from '@librechat/client';
 import type { RefObject, ReactNode, ReactElement } from 'react';
@@ -17,13 +18,18 @@ import useConversationSeen from '../../react/messages/useConversationSeen';
 import useScrollbarGutter from '../../react/messages/useScrollbarGutter';
 import { useOptionalSteerHost } from '../../react/steer/host';
 import { useMessagesHost } from '../../react/messages/host';
+import { sentMessageFamily } from '../../react/generation';
 import { useChatContext } from '../../react/chat/context';
 import { useMessagePartsHost } from '../../react/host';
+import useHeldEdit from '../../react/messages/edit';
 import PendingSteers from './PendingSteers';
 import ScrollButton from './ScrollButton';
 import PendingTurn from './PendingTurn';
 import MessageNav from './MessageNav';
+import { scroller } from './scroller';
 import Thread from './thread/Thread';
+import Answering from './Answering';
+import HeldSend from './HeldSend';
 
 export type { MessagesThreadProps, MessagesScrollButtonProps };
 
@@ -65,6 +71,7 @@ export type MessagesViewProps = {
   }) => ReactNode;
 };
 
+const followByDefault = (): boolean => true;
 const renderDefaultThread = (props: MessagesThreadProps): ReactNode => <Thread {...props} />;
 const renderDefaultScrollButton = (props: MessagesScrollButtonProps): ReactNode => (
   <ScrollButton {...props} />
@@ -135,9 +142,14 @@ export default function MessagesView({
     latestMessageId,
     latestMessageDepth,
     messagesKey,
+    getMessages,
   } = useChatContext();
   const conversationId = conversation?.conversationId;
+  useHeldEdit({ index, getMessages, isSubmitting, conversationId, open: setCurrentEditId });
   const autoScroll = host.useAutoScroll();
+  const { useFollowResponse = followByDefault } = host;
+  const followResponse = useFollowResponse();
+  const sentMessageId = useAtomValue(sentMessageFamily(index));
   const {
     contentRef,
     scrollableRef,
@@ -146,6 +158,7 @@ export default function MessagesView({
     debouncedHandleScroll,
     handleNearBottomChange,
     handleInsertAbove,
+    isGliding,
   } = useMessageScrolling({
     messagesTree,
     conversationId,
@@ -153,6 +166,8 @@ export default function MessagesView({
     abortScroll,
     setAbortScroll,
     autoScroll,
+    followResponse,
+    sentMessageId,
   });
 
   useScrollbarGutter(scrollableRef);
@@ -244,8 +259,9 @@ export default function MessagesView({
             browser's scroll anchoring is off: the two reacting to the same insertions would
             double-correct. Otherwise the browser holds the reader and the hook stands down. */}
         <div
+          {...scroller}
           className={cn(
-            'h-full w-full scrollbar-gutter-stable overflow-y-auto',
+            scroller.className,
             mountWindow != null && pinsByHand(isSubmitting) && '[overflow-anchor:none]',
           )}
           onScroll={debouncedHandleScroll}
@@ -268,6 +284,7 @@ export default function MessagesView({
                   ref={primary ? screenshotTargetRef : undefined}
                   data-conversation-id={treeConversationId}
                   data-testid={primary ? 'screenshot-target' : undefined}
+                  data-print-thread={primary ? '' : undefined}
                 >
                   <RowMountProvider mountWindow={mountWindow} gates={gates}>
                     <OffscreenRowsProvider observe={observeRow}>
@@ -282,6 +299,9 @@ export default function MessagesView({
                     </OffscreenRowsProvider>
                   </RowMountProvider>
                 </div>
+                {/* It has nothing to show while the page writes the answer itself, and the list
+                    renders on every frame of that. */}
+                {!isSubmitting && <Answering messages={messages} fullWidth={maximizeChatSpace} />}
                 {renderPendingTurn?.({ scrollableRef, messages, maximizeChatSpace })}
               </>
             )}
@@ -299,6 +319,11 @@ export default function MessagesView({
                 index,
                 fullWidth: maximizeChatSpace,
               })}
+            <HeldSend
+              conversationId={treeConversationId}
+              index={index}
+              fullWidth={maximizeChatSpace}
+            />
             <div
               id={primary ? 'messages-end' : undefined}
               className="group h-0 w-full shrink-0"
@@ -315,6 +340,7 @@ export default function MessagesView({
           messagesEndRef,
           scrollHandler: handleSmoothToRef,
           onNearBottomChange: handleNearBottom,
+          isGliding,
         })}
 
         {nav}

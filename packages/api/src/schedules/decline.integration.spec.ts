@@ -38,17 +38,20 @@ import { buildPendingAction } from '~/agents/hitl/policy';
 import { createFixedPauseReferences } from './reference';
 import { createFixedDispatchJob } from './dispatch';
 import { createSchedulesService } from './service';
+import { asTurn } from '~/agents/chat/turn.helper';
 
 const db = new mongoose.Mongoose();
 let mongo: MongoMemoryServer;
 const methods = createMethods(db);
 const tenantId = 'tenant';
+/** The generic sentence a resumed chat is told, marked as this host's. */
+const markedResumeFailure = '{"type":"host_error","message":"Resume failed"}';
 const context = () => ({ userId: new db.Types.ObjectId().toString(), tenantId });
 
 beforeAll(async () => {
   mongo = await MongoMemoryServer.create({ instance: { args: ['--nounixsocket'] } });
   createModels(db);
-  await db.connect(mongo.getUri());
+  await db.connect(mongo.getUri(), { autoIndex: false, autoCreate: false });
   await mongoose.connect(mongo.getUri());
   await methods.ensureScheduleIndexes();
 });
@@ -101,7 +104,7 @@ async function fixture(owner: ReturnType<typeof context>, slot: number) {
   const admit = async () => {
     const occurrence = await admitFixedOccurrence(
       {
-        _isAgentTrigger: true,
+        ...asTurn({ triggered: true }),
         body: {
           agentTrigger: {
             version: 1,
@@ -1062,7 +1065,7 @@ async function expectPrivateSettlement(outcome: Outcome, redis?: Redis) {
       upsertBalance: async () => null,
       initializeNullBalance: async () => null,
       resolveAgentFireAccess: async () => 'ok',
-      getChatProject: async () => null,
+      getChatProjectGrant: async () => null,
       isUserDeleting: async () => false,
       enqueueAgentTrigger: async () => undefined,
       getTriggerDelivery: async () => null,
@@ -1507,7 +1510,7 @@ async function expectPrivateSettlement(outcome: Outcome, redis?: Redis) {
       const completion = jest.spyOn(jobs, 'completeJob').mockResolvedValueOnce(false);
       try {
         await expect(execution.finalizeFailure('private upstream detail')).resolves.toBe(false);
-        expect(completion).toHaveBeenCalledWith(streamId, 'Resume failed', createdAt, {
+        expect(completion).toHaveBeenCalledWith(streamId, markedResumeFailure, createdAt, {
           expectedProviderExecutionId: next,
         });
       } finally {
@@ -2089,7 +2092,7 @@ function lifecycleService(
       upsertBalance: async () => null,
       initializeNullBalance: async () => null,
       resolveAgentFireAccess: async () => 'ok',
-      getChatProject: async () => null,
+      getChatProjectGrant: async () => null,
       isUserDeleting: async () => false,
       enqueueAgentTrigger: async () => undefined,
       getTriggerDelivery: async () => null,

@@ -13,8 +13,10 @@ import type {
   TAgentsEndpoint,
 } from 'librechat-data-provider';
 import type { WorkspaceEditFileFeature } from '~/code/edits';
+import type { CommandSecretName } from './secrets/types';
+import type { WorkerPrincipalType } from '~/code/worker';
+import { createRefusedCodeEnvironmentError, CodeWorkspaceSelectionError } from '~/code/errors';
 import { isCodeEnvironmentSelectionEnabled } from '~/code/protocol';
-import { CodeWorkspaceSelectionError } from '~/code/errors';
 
 export const CODE_API_EXPECTED_PROFILE_HEADER = 'X-CodeAPI-Expected-Profile';
 export const CODE_API_BRIDGE_WORKER_HEADER = 'X-LibreChat-Code-Worker-ID';
@@ -37,6 +39,10 @@ export type CodeEnvironmentConfig = NonNullable<
 >[number] & {
   /** Server-resolved control plane for a principal-owned attached environment. */
   controlPlaneId?: string;
+  /** Whose computer a registered environment runs on. */
+  principalType?: WorkerPrincipalType;
+  /** Written by the config merge for every entry: its stored address may not be used. */
+  refused?: boolean;
 };
 
 export interface CodeExecutionContext {
@@ -56,6 +62,8 @@ export interface CodeExecutionContext {
   codeEnvironmentSettings?: CodeEnvironmentUserSettings;
   /** Server-derived conversation identity, activated only after worker capability negotiation. */
   conversationWorkspaceInstanceId?: string;
+  /** The secrets of the agent that its commands can use. Unknown where nobody asked. */
+  commandSecrets?: CommandSecretName[];
   additionalCodeWorkspaces?: NonNullable<CodeExecutionContext['codeWorkspace']>[];
   /** Live, server-validated directory selection. Never derive session reuse from this field. */
   codeWorkspace?: CodeWorkspaceSelection & {
@@ -71,6 +79,8 @@ export interface CodeExecutionContext {
     editFileFeatures?: WorkspaceEditFileFeature[];
     /** The worker negotiated detached commands and the environment has not opted out. */
     detachedCommands?: boolean;
+    /** The worker can use sealed secrets and the environment has not opted out. */
+    commandSecrets?: boolean;
     instructions?: CodeWorkspaceDescriptor['instructions'];
     environment?: CodeWorkspaceDescriptor['environment'];
   };
@@ -281,6 +291,9 @@ export function getCodeExecutionBaseUrl(
 ): string {
   if (profile === 'default') {
     return getCodeBaseURL().replace(/\/+$/, '');
+  }
+  if (environment?.refused) {
+    throw createRefusedCodeEnvironmentError();
   }
   if (environment) {
     return environment.baseURL.trim().replace(/\/+$/, '');

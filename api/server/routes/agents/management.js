@@ -19,7 +19,7 @@ const {
   ioredisClient,
   mapAgentManagementError,
   restoreTenantContextFromReq,
-  resolveToolRoleGrants,
+  checkToolResourceUploadPermission,
   toUpdatableAgent,
 } = require('@librechat/api');
 const {
@@ -33,6 +33,7 @@ const { hasCapability } = require('~/server/middleware/roles/capabilities');
 const { checkPermission, findAccessibleResources } = require('~/server/services/PermissionService');
 const { createMulterInstance } = require('~/server/routes/files/multer');
 const { handleFileUpload } = require('~/server/routes/files/files');
+const { deleteAgentWithFiles } = require('~/server/services/Files/process');
 const { checkCapability, getEndpointsConfig } = require('~/server/services/Config');
 const v1 = require('~/server/controllers/agents/v1');
 const db = require('~/models');
@@ -63,7 +64,7 @@ const deleteHandler = createAgentManagementDeleteHandler({
   getAgentWithVersionCount: db.getAgentWithVersionCount,
   checkPermission,
   hasCapability,
-  deleteAgent: db.deleteAgent,
+  deleteAgent: deleteAgentWithFiles,
 });
 const fileHandlers = createAgentManagementFileHandlers({
   getRoleByName: db.getRoleByName,
@@ -109,15 +110,17 @@ const fileHandlers = createAgentManagementFileHandlers({
       if (!(await checkCapability(req, AgentCapabilities.execute_code))) {
         return false;
       }
-      return (await resolveToolRoleGrants({ req, getRoleByName: db.getRoleByName })).runCode;
     }
     if (purpose === EToolResources.file_search) {
       if (!(await checkCapability(req, AgentCapabilities.file_search))) {
         return false;
       }
-      return (await resolveToolRoleGrants({ req, getRoleByName: db.getRoleByName })).fileSearch;
     }
-    return true;
+    return await checkToolResourceUploadPermission({
+      req,
+      toolResource: purpose,
+      getRoleByName: db.getRoleByName,
+    });
   },
   runUploadExclusive: createAgentUploadLock({ redisClient: ioredisClient }),
 });
@@ -175,7 +178,7 @@ router.get('/:id/files', fileHandlers.list);
 router.delete('/:id/files/:fileId', fileHandlers.remove);
 router.get('/:id', readHandlers.get);
 router.patch('/:id', strictConfigMiddleware, updateHandler);
-router.delete('/:id', deleteHandler);
+router.delete('/:id', configMiddleware, deleteHandler);
 
 router.use((_req, res) => {
   const { status, body } = mapAgentManagementError('not_found');

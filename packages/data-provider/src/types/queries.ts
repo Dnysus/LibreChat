@@ -86,6 +86,10 @@ export type ProjectListParams = {
 
 export type ProjectListResponse = {
   projects: t.TChatProject[];
+  /** Projects of others, with the first page only. */
+  shared?: t.TChatProject[];
+  /** There are more of those than the server lists. A search reaches the rest. */
+  moreShared?: boolean;
   nextCursor: string | null;
 };
 
@@ -324,6 +328,8 @@ export interface MCPServerStatus {
     | 'authorized'
     | 'needs_authorization'
     | 'error';
+  /** A stored sign-in exists but can no longer be used. Only set with `needs_authorization`. */
+  signInEnded?: true;
   /** Shared credential/catalog generation observed by the status endpoint. */
   authorizationGeneration?: string;
 }
@@ -339,6 +345,10 @@ export interface MCPAuthValuesResponse {
   success: boolean;
   serverName: string;
   authValueFlags: Record<string, boolean>;
+  /** The saved values of the variables marked `sensitive: false`; secrets are never included. */
+  authValues?: Record<string, string>;
+  /** Whether a sign-in is stored for the server, also one that has expired. */
+  signedIn?: boolean;
 }
 
 /**

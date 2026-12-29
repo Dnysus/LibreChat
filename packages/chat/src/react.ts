@@ -4,8 +4,10 @@ export * from './react/stream';
 export * from './react/subagents';
 export * from './react/usage';
 export * from './react/thread';
+export * from './react/recall';
 export * from './react/latest';
 export { useShared } from './react/shared';
+export * from './react/area';
 export * from './react/approval';
 export {
   ArtifactRevisionsContext,
@@ -19,12 +21,21 @@ export {
   MessagePartsHostProvider,
   setDefaultMessagePartsHost,
 } from './react/host';
+export { parseDraft } from './core/parts/exhibit';
+export type {
+  ArtifactDraft,
+  SavedArtifacts,
+  ArtifactWriting,
+  LibraryArtifact,
+} from './core/parts/exhibit';
 export type {
   MessagePartsHost,
   MessagePartsUser,
   MessagePartsToast,
   MessagePartsShare,
   LoadedSkill,
+  SkillUndo,
+  SkillUndoResult,
   ContentPartsSlotProps,
   MessagePartMessage,
   MessagePartsMarkdownProps,
@@ -35,6 +46,7 @@ export type {
   MarkdownMermaidProps,
   MarkdownExtensions,
   MessagePartsUserTextPreferences,
+  ExhibitPanel,
   ToolCallChrome,
   ToolCallLocalize,
   SetKeyDialogProps,
@@ -50,6 +62,7 @@ export {
   useAgentBuilderAccess,
 } from './react/errors';
 export {
+  clearSteerState,
   resetSteerFamilies,
   escalatingSteerFamily,
   pendingSteersByConvoId,
@@ -66,6 +79,7 @@ export type { RevealedQueuedTurn } from './react/steer/atoms';
 export { useCompactionPhase, recordCompactionAtom } from './react/stream/compaction';
 export {
   runEndByIndex,
+  clearQueueState,
   resetQueueFamilies,
   detachFirstQueue,
   settleFirstQueue,
@@ -83,16 +97,32 @@ export {
   pendingQueuedTurnEnqueueIdsByConvoId,
 } from './react/steer/queue';
 export { recoveryDispositionsFamily } from './react/steer/recovery';
+export { heldSendFamily, returnedDraftFamily, clearHeldSends } from './react/held';
 export { ComposerRestoreProvider, useComposerRestoreHost } from './react/steer/restore';
-export type { RestoreToComposer, RewakeDrain, ComposerRestoreHost } from './react/steer/restore';
+export type {
+  RewakeDrain,
+  SubmitComposer,
+  RestoreToComposer,
+  ComposerRestoreHost,
+} from './react/steer/restore';
 export {
   getReasoningStateKey,
+  replyDraftsByConvoId,
   pendingQuotesByConvoId,
+  pendingRepliesByConvoId,
   pendingManualSkillsByConvoId,
+  pendingComposerTextByConvoId,
   clearPendingComposerContext,
   pendingReasoningOverrideFamily,
   clearPendingReasoningOverrides,
 } from './react/composer';
+export {
+  stagePassage,
+  countPassages,
+  canStagePassage,
+  replyTargetByConvoId,
+} from './react/replies';
+export type { Anchor, ReplyTarget, StageOutcome } from './react/replies';
 export {
   submissionByIndex,
   clearSubmissions,
@@ -109,6 +139,7 @@ export {
   showStopButtonByIndex,
   abortScrollFamily,
   launchedConversationFamily,
+  sentMessageFamily,
 } from './react/generation';
 export { SteerHostProvider, useOptionalSteerHost, useSteerHost } from './react/steer/host';
 export type {
@@ -171,6 +202,8 @@ export {
   sideChatRequestAtom,
   sideChatAvailableAtom,
 } from './react/side/state';
+export { requestSideChat } from './react/side/request';
+export type { SideChatRequest } from './react/side/request';
 export type { SideChatBeside } from './react/side/state';
 export type { SideChat } from './react/side/state';
 export { useSideChatHost, SideChatHostProvider } from './react/side/host';
@@ -209,6 +242,7 @@ export type {
   MarkdownVariant,
   MessageCopyInput,
   MessageFeedbackWrite,
+  RatingAccept,
   MessageFeedbackEvents,
   ForkPreferences,
   ForkConversation,
@@ -224,6 +258,7 @@ export type {
   MessageAudioButtonProps,
   MessageSlotProps,
   WakeupSlotProps,
+  EventNoticeSlotProps,
   EventSubscriptionSlotProps,
   MessageBodySlotProps,
 } from './react/messages/host';
@@ -294,6 +329,8 @@ export {
   toolPanelSpacingClassName,
   ReasoningDisclosureContext,
 } from './react/parts/disclosure';
+export { usePanelChoice, usePanelState } from './react/parts/panel';
+export { ReplyMemoriesProvider } from './react/parts/memory';
 export type {
   ToolDisclosures,
   ToolContentQuery,
@@ -333,13 +370,16 @@ export {
   askAnswerTextAtom,
   useAskAnswerHost,
   useLiveAskPauses,
+  useDrawnAskPauses,
   askSubmitStatusAtom,
   askAnswerCheckedAtom,
+  LiveAskPausesContext,
   AskAnswerHostProvider,
   askAnswerSelectionAtom,
   expandedAskActionsAtom,
   releasedComposerTextAtom,
 } from './react/parts/ask';
+export { approvalTextAtom, takePauseCardText } from './react/parts/unsent';
 export type {
   LiveAskPauses,
   AskAnswerStatus,

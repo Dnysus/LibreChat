@@ -169,6 +169,7 @@ const hidden = {
   },
 };
 const after = {
+  returnDocument: 'after',
   projection: {
     fixedJob: 0,
     fixedScheduleAdmission: 0,
@@ -179,10 +180,9 @@ const after = {
     fixedPausedDrainExecution: 0,
     checkpointNamespace: 0,
   },
-  returnDocument: 'after',
   returnOriginal: false,
 };
-const prior = { ...hidden, returnDocument: 'before', returnOriginal: true };
+const prior = { returnDocument: 'before', ...hidden, returnOriginal: true };
 const key = { scheduleId: 'sched_a', scheduledFor: at };
 const active = { ...key, status: { $in: ['started', 'requires_action'] } };
 const live = { ...active, fixedJob: null };
@@ -1127,6 +1127,8 @@ describe("a schedule's own step, between the row write and the mark", () => {
       'schedule updateOne',
       'schedule updateOne',
       'schedule updateOne',
+      // Looks for a schedule that had this one run; finds nothing for one that repeats.
+      'schedule findOne',
       'run updateOne',
     ]);
     expect(await card()).toMatchObject({
@@ -1306,6 +1308,8 @@ describe("a schedule's own step, between the row write and the mark", () => {
     expect(order()).toEqual([
       'run insertOne',
       'schedule updateOne',
+      // Looks for a schedule that had this one run; finds nothing for one that repeats.
+      'schedule findOne',
       'schedule findOneAndUpdate',
       'schedule updateOne',
       'run updateOne',
@@ -1401,7 +1405,17 @@ describe("a schedule's own step, between the row write and the mark", () => {
         method: 'findOne',
         args: [
           { ...key, kind: null },
-          { projection: { configRevision: 1, firedAt: 1, fixedScheduleTarget: 1 } },
+          {
+            projection: {
+              status: 1,
+              error: 1,
+              abortSource: 1,
+              stopRequested: 1,
+              configRevision: 1,
+              firedAt: 1,
+              fixedScheduleTarget: 1,
+            },
+          },
         ],
       }),
     );

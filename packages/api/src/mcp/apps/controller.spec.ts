@@ -1,10 +1,14 @@
 import { EventEmitter } from 'events';
+import { AppService } from '@librechat/data-schemas';
+import { agentsEndpointSchema } from 'librechat-data-provider';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
-import type { MCPOptions } from 'librechat-data-provider';
+import type { MCPOptions, TMCPAppOperationLimits } from 'librechat-data-provider';
 import type { RequestHandler, Response } from 'express';
 import type { MCPAppsControllerDependencies } from './controller';
 import type { MCPAppsProxyManager } from '../apps';
+import { clearToolApprovalHooks, registerToolApprovalHook } from '~/agents/hitl/hooks';
 import { createMCPAppsController } from './controller';
+import { checkTool } from '~/exhibit/live/approve';
 import { MCPAppOperationBudget } from './budget';
 import { getPluginAuthMap } from '~/agents/auth';
 
@@ -21,7 +25,7 @@ type MockRequest = EventEmitter & {
   user?: { id: string; role?: string };
   config?: {
     mcpAppSandbox?: {
-      operationLimits?: Partial<{ maxBytes: number; timeoutMs: number; maxActive: number }>;
+      operationLimits?: Partial<TMCPAppOperationLimits>;
     };
     mcpSettings?: {
       apps?: boolean;
@@ -110,6 +114,7 @@ function makeDependencies(manager: MCPAppsProxyManager) {
       serverConfig: { type: 'stdio', command: 'cached', args: [] },
       connectionOwner: 'principal',
     })),
+    checkTool: jest.fn(async () => 'allow'),
     findPluginAuthsByKeys: jest.fn(),
     tokenMethods: {
       findToken: jest.fn(),
@@ -132,6 +137,8 @@ const makeManager = (): jest.Mocked<MCPAppsProxyManager> => ({
 });
 
 describe('createMCPAppsController', () => {
+  afterEach(() => clearToolApprovalHooks());
+
   beforeEach(() => {
     jest.clearAllMocks();
     mockGetPluginAuthMap.mockResolvedValue({ mcp_srv: { API_KEY: 'secret' } });
@@ -501,6 +508,91 @@ describe('createMCPAppsController', () => {
     expect(dependencies.logger.error).not.toHaveBeenCalled();
   });
 
+  /** An App calls a tool that the real rules decide about. */
+  const callUnderRules = async (rules: Record<string, unknown>) => {
+    const manager = makeManager();
+    manager.appToolCall.mockResolvedValue({ content: [] });
+    const base = await AppService({ config: {} });
+    const agents = agentsEndpointSchema.parse({ toolApproval: { enabled: true, ...rules } });
+    const config = { ...base, endpoints: { ...base.endpoints, agents } };
+    const caller = { user: { id: 'user-1', role: 'USER', idOnTheSource: null }, config };
+    const { dependencies } = makeDependencies(manager);
+    const controller = createMCPAppsController({
+      ...dependencies,
+      checkTool: (_request, call, signal) => checkTool(caller, call, signal),
+    });
+    const request = makeRequest({
+      body: { serverName: 'srv', serverBinding: 'binding', toolName: 'remove' },
+      config: { mcpSettings: { apps: true } },
+    });
+    const response = makeResponse();
+    await controller.appToolCall(asHandlerRequest(request), asHandlerResponse(response), jest.fn());
+    return { manager, response };
+  };
+
+  it.each([
+    ['refuses a tool the policy denies', { mode: 'bypass', deny: ['remove_mcp_srv'] }, false],
+    [
+      'calls a tool the policy asks about, which the person has confirmed',
+      { mode: 'default' },
+      true,
+    ],
+    ['calls a tool where rules are switched off', { enabled: false, deny: ['*'] }, true],
+  ])('%s', async (_what, rules, runs) => {
+    const { manager, response } = await callUnderRules(rules);
+    expect(manager.appToolCall).toHaveBeenCalledTimes(runs ? 1 : 0);
+    if (runs) {
+      expect(response.json).toHaveBeenCalledWith({ content: [] });
+      return;
+    }
+    expect(response.status).toHaveBeenCalledWith(403);
+    expect(response.json).toHaveBeenCalledWith(
+      expect.objectContaining({ error: 'tool_not_allowed' }),
+    );
+  });
+
+  it.each([
+    ['fails', () => Promise.reject(new Error('broken'))],
+    ['gives no valid answer', async () => ({ decision: 'maybe' }) as never],
+  ])('refuses a tool when a hook beside the policy %s', async (_what, hook) => {
+    registerToolApprovalHook(() => hook);
+    for (const rules of [{ mode: 'bypass' }, { mode: 'default' }]) {
+      const { manager, response } = await callUnderRules(rules);
+      expect(manager.appToolCall).not.toHaveBeenCalled();
+      expect(response.status).toHaveBeenCalledWith(403);
+      expect(response.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: 'tool_not_allowed' }),
+      );
+    }
+  });
+
+  it('logs the kind of a failed tool call without the words of the server', async () => {
+    const manager = makeManager();
+    const words = 'No row for customer 4711';
+    manager.appToolCall.mockRejectedValue(new McpError(ErrorCode.InternalError, words, { words }));
+    const { dependencies } = makeDependencies(manager);
+    const response = makeResponse();
+
+    await createMCPAppsController(dependencies).appToolCall(
+      asHandlerRequest(
+        makeRequest({
+          body: { serverName: 'srv', serverBinding: 'binding', toolName: 'find' },
+          config: {
+            mcpSettings: { apps: true },
+            mcpConfig: { srv: { type: 'stdio', command: 'test', args: [] } },
+          },
+        }),
+      ),
+      asHandlerResponse(response),
+      jest.fn(),
+    );
+
+    expect(response.status).toHaveBeenCalledWith(500);
+    expect(jest.mocked(dependencies.logger.error).mock.calls).toEqual([
+      ['[appToolCall] Error:', { type: 'Error', code: ErrorCode.InternalError }],
+    ]);
+  });
+
   it('stops before registry and manager work when strict admission config fails', async () => {
     const manager = makeManager();
     const { dependencies } = makeDependencies(manager);
@@ -852,9 +944,7 @@ describe('createMCPAppsController', () => {
 });
 
 describe('App operation budgets at the authenticated HTTP boundary', () => {
-  const admitted = (
-    operationLimits: Partial<{ maxBytes: number; timeoutMs: number; maxActive: number }> = {},
-  ) =>
+  const admitted = (operationLimits: Partial<TMCPAppOperationLimits> = {}) =>
     makeRequest({
       config: {
         mcpSettings: { apps: true },
@@ -969,6 +1059,45 @@ describe('App operation budgets at the authenticated HTTP boundary', () => {
     expect(manager.readResource).toHaveBeenCalledTimes(2);
     expect(allowed.json).toHaveBeenCalledWith({ contents: [] });
   });
+
+  it.each(['readMCPResource', 'validateMCPApp'] as const)(
+    'refuses %s past one user share while another user is served',
+    async (name) => {
+      const manager = makeManager();
+      manager.readResource.mockResolvedValue({ contents: [] });
+      manager.validateAppBinding.mockResolvedValue({ valid: true });
+      const operationBudget = new MCPAppOperationBudget();
+      const { dependencies } = makeDependencies(manager);
+      dependencies.getOperationBudget = () => operationBudget;
+      const handler = createMCPAppsController(dependencies)[name];
+      const send = async (id?: string) => {
+        const request = admitted({ maxActive: 4, maxActivePerUser: 1 });
+        if (id && request.user) {
+          request.user = { ...request.user, id };
+        }
+        const response = makeResponse();
+        await handler(asHandlerRequest(request), asHandlerResponse(response), jest.fn());
+        return response;
+      };
+      let finish!: () => void;
+      const holding = operationBudget.run(
+        new AbortController().signal,
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
+        undefined,
+        admitted().user,
+      );
+
+      expect((await send()).status).toHaveBeenCalledWith(503);
+      expect((await send('another-user')).status).not.toHaveBeenCalled();
+
+      finish();
+      await holding;
+      expect((await send()).status).not.toHaveBeenCalled();
+    },
+  );
 
   it('returns 504 when upstream ignores the deadline and does not write its late reply', async () => {
     const manager = makeManager();

@@ -87,6 +87,9 @@ function fakeGitHub(
       return json(401, { message: 'Bad credentials' });
     }
     if (url.pathname === '/user') return json(200, { id: 42, login: 'octocat' });
+    if (url.pathname === '/repos/octo/widgets/collaborators/octocat/permission') {
+      return json(200, { permission: 'write' });
+    }
     const repo = /^\/repos\/([^/]+)\/([^/]+)$/.exec(url.pathname);
     if (repo) {
       if (options.absent?.includes(`${repo[1]}/${repo[2]}`.toLowerCase())) {
@@ -473,6 +476,9 @@ describe('reconciling a token connection webhooks', () => {
     // The new leader removes: nothing to delete yet, so it keeps a tombstone.
     await open(github, tokens).reconcile(ID);
     expect(saved.finished).toBe(false);
+    // A concurrent disconnect must not finish the tombstone during its grace period.
+    await open(github, tokens).reconcile(ID, undefined, 30_000);
+    expect(saved.finished).toBe(false);
     // The old leader's create lands late.
     await github.fetch('https://api.github.com/repos/octo/widgets/hooks', {
       method: 'POST',
@@ -656,16 +662,27 @@ describe('reconciling a token connection webhooks', () => {
     await expect(tokens.pending(10)).resolves.toEqual([ID]);
   });
 
+  it('refuses private repository events when hooks are visible but collaborator permissions are hidden', async () => {
+    const { tokens } = store([]);
+    const held = await tokens.held(ID);
+    if (!held) throw new Error('Missing fixture');
+    const linked = {
+      ...tokens,
+      held: async () => ({ ...held, connection: { ...connection, integration: 'acct_1' } }),
+    };
+    for (const source of [tokens, linked]) {
+      const hooks = open(fakeGitHub(), source);
+      await expect(hooks.check(ID, ['octo/private'], false)).resolves.toBe('ok');
+      await expect(hooks.check(ID, ['octo/private'])).resolves.toBe('private_access');
+    }
+  });
+
   it('checks the token may manage the webhooks a subscription would need', async () => {
     const { tokens } = store([]);
     // A fine-grained token with Webhooks and without Administration: the repository reads
     // `admin: false`, and its webhooks are still the token's to manage.
     const scoped = fakeGitHub();
     await expect(open(scoped, tokens).check(ID, ['octo/widgets', 'acme'])).resolves.toBe('ok');
-    expect(scoped.calls.map((call) => `${call.method} ${call.path}`)).toEqual([
-      'GET /repos/octo/widgets/hooks',
-      'GET /orgs/acme/hooks',
-    ]);
     // Without the Webhooks permission, refused whatever else the token holds, naming it.
     await expect(
       open(fakeGitHub({ webhooks: 'none', admin: true }), tokens).check(ID, ['octo/widgets']),

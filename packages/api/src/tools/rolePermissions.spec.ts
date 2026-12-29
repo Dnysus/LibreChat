@@ -1,3 +1,4 @@
+import { logger } from '@librechat/data-schemas';
 import { Tools, Permissions, EToolResources, PermissionTypes } from 'librechat-data-provider';
 import type { Request as ServerRequest } from 'express';
 import type { IRole } from '@librechat/data-schemas';
@@ -16,6 +17,7 @@ const buildRole = (overrides: Record<string, unknown> = {}) =>
       [PermissionTypes.FILE_SEARCH]: { [Permissions.USE]: true },
       [PermissionTypes.RUN_CODE]: { [Permissions.USE]: true },
       [PermissionTypes.WEB_SEARCH]: { [Permissions.USE]: true },
+      [PermissionTypes.SKILLS]: { [Permissions.USE]: true },
       ...overrides,
     },
   }) as unknown as IRole;
@@ -152,6 +154,24 @@ describe('resolveToolRolePermissions', () => {
     expect(getRoleByName).not.toHaveBeenCalled();
     expect(canUse(Tools.file_search)).toBe(true);
   });
+
+  it('logs the denial of a tool the agent requests', async () => {
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => logger);
+    const getRoleByName = jest
+      .fn()
+      .mockResolvedValue(buildRole({ [PermissionTypes.WEB_SEARCH]: { [Permissions.USE]: false } }));
+    const canUse = await resolveToolRolePermissions({
+      req: buildReq(),
+      tools: [Tools.web_search],
+      getRoleByName,
+    });
+
+    expect(canUse(Tools.web_search)).toBe(false);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining(`[${PermissionTypes.WEB_SEARCH}] Forbidden`),
+    );
+    warn.mockRestore();
+  });
 });
 
 describe('checkToolResourceUploadPermission', () => {
@@ -178,13 +198,14 @@ describe('checkToolResourceUploadPermission', () => {
 });
 
 describe('resolveToolRoleGrants', () => {
-  it('reports all three grants from one role read', async () => {
+  it('reports every grant from one role read', async () => {
     const getRoleByName = jest.fn().mockResolvedValue(buildRole());
 
     await expect(resolveToolRoleGrants({ req: buildReq(), getRoleByName })).resolves.toEqual({
       runCode: true,
       fileSearch: true,
       webSearch: true,
+      skills: true,
     });
     expect(getRoleByName).toHaveBeenCalledTimes(1);
   });
@@ -198,10 +219,11 @@ describe('resolveToolRoleGrants', () => {
       runCode: false,
       fileSearch: true,
       webSearch: true,
+      skills: true,
     });
   });
 
-  it('denies web search independently of the other two grants', async () => {
+  it('denies web search independently of the other grants', async () => {
     const getRoleByName = jest
       .fn()
       .mockResolvedValue(buildRole({ [PermissionTypes.WEB_SEARCH]: { [Permissions.USE]: false } }));
@@ -210,7 +232,32 @@ describe('resolveToolRoleGrants', () => {
       runCode: true,
       fileSearch: true,
       webSearch: false,
+      skills: true,
     });
+  });
+
+  /** The grants are read on every agent request, whether or not the agent uses
+   *  the tool, so a role without web search would log a denial per message. */
+  it('resolves withheld grants without logging a denial', async () => {
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => logger);
+    const withheld = { [Permissions.USE]: false };
+    const getRoleByName = jest.fn().mockResolvedValue(
+      buildRole({
+        [PermissionTypes.RUN_CODE]: withheld,
+        [PermissionTypes.FILE_SEARCH]: withheld,
+        [PermissionTypes.WEB_SEARCH]: withheld,
+        [PermissionTypes.SKILLS]: withheld,
+      }),
+    );
+
+    await expect(resolveToolRoleGrants({ req: buildReq(), getRoleByName })).resolves.toEqual({
+      runCode: false,
+      fileSearch: false,
+      webSearch: false,
+      skills: false,
+    });
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   /** The whole point of centralizing: several gates on one request must not
@@ -229,13 +276,14 @@ describe('resolveToolRoleGrants', () => {
     expect(getRoleByName).toHaveBeenCalledTimes(1);
   });
 
-  it('fails all three grants closed when the role lookup throws', async () => {
+  it('fails every grant closed when the role lookup throws', async () => {
     const getRoleByName = jest.fn().mockRejectedValue(new Error('unreachable'));
 
     await expect(resolveToolRoleGrants({ req: buildReq(), getRoleByName })).resolves.toEqual({
       runCode: false,
       fileSearch: false,
       webSearch: false,
+      skills: false,
     });
   });
 });

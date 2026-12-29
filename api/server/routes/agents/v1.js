@@ -1,5 +1,11 @@
 const express = require('express');
-const { generateCheckAccess, listModelSpecHandoffs } = require('@librechat/api');
+const {
+  a2aHost,
+  connectA2AAgent,
+  createA2ADirectory,
+  generateCheckAccess,
+  listModelSpecHandoffs,
+} = require('@librechat/api');
 const { PermissionTypes, Permissions, PermissionBits } = require('librechat-data-provider');
 const {
   configMiddleware,
@@ -11,6 +17,7 @@ const { getRoleByName } = require('~/models');
 const actions = require('./actions');
 const tools = require('./tools');
 const channels = require('./channels');
+const secrets = require('./secrets');
 
 const router = express.Router();
 const avatar = express.Router();
@@ -38,13 +45,33 @@ router.use('/actions', configMiddleware, actions);
  */
 router.use('/tools', configMiddleware, tools);
 router.use('/:agentId/channels', channels);
+/**
+ * The secrets of agents. No answer holds a value.
+ * @route GET /agents/secrets/mine
+ * @route GET /agents/secrets/mine/:id
+ * @route PUT|DELETE /agents/secrets/mine/:id/:name
+ * @route GET|POST /agents/:id/secrets
+ * @route PUT|DELETE /agents/:id/secrets/:name
+ */
+router.use('/secrets/mine', checkAgentAccess, secrets.mine);
+router.use('/:id/secrets', checkAgentCreate, secrets.editors);
 
 /**
  * Get all agent categories with counts
  * @route GET /agents/categories
  */
-router.get('/categories', v1.getAgentCategories);
+router.get('/categories', configMiddleware, v1.getAgentCategories);
 router.get('/handoff-targets', checkAgentAccess, strictConfigMiddleware, listModelSpecHandoffs);
+/**
+ * Describes a remote A2A agent that the user's role may pick in the builder.
+ * @route GET /agents/a2a/:id
+ */
+router.get(
+  '/a2a/:id',
+  checkAgentCreate,
+  strictConfigMiddleware,
+  createA2ADirectory({ connect: (options) => connectA2AAgent(options, a2aHost) }),
+);
 /**
  * Creates an agent.
  * @route POST /agents
@@ -67,6 +94,7 @@ router.get(
     requiredPermission: PermissionBits.VIEW,
     resourceIdParam: 'id',
   }),
+  configMiddleware,
   v1.getAgent,
 );
 
@@ -154,6 +182,7 @@ router.delete(
     requiredPermission: PermissionBits.DELETE,
     resourceIdParam: 'id',
   }),
+  configMiddleware,
   v1.deleteAgent,
 );
 

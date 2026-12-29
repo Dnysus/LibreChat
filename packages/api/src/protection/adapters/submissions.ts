@@ -1,4 +1,5 @@
 import { isProxy } from 'node:util/types';
+import type { GraphEdge } from 'librechat-data-provider';
 import type { ContentFieldMap, ContentSource, JsonPointer, TextContentFragment } from '../types';
 import type { ContentTraversalScope, VisitNestedStringsBudget } from './nested';
 import {
@@ -19,7 +20,8 @@ import { getCanonicalFileInspectionCoverage } from '../files';
 
 interface AgentEdgeInput {
   readonly description?: string;
-  readonly prompt?: string;
+  /** Only a saved prompt is text to check; one built in code is a function. */
+  readonly prompt?: GraphEdge['prompt'];
   readonly promptKey?: string;
 }
 
@@ -214,6 +216,8 @@ interface StoredToolCallInput {
   readonly args?: unknown;
   readonly arguments?: unknown;
   readonly output?: unknown;
+  /** The questions of the tool, with the answers it got. */
+  readonly inputs?: readonly ({ readonly answer?: unknown } | null | undefined)[];
   readonly function?: {
     readonly name?: unknown;
     readonly arguments?: unknown;
@@ -1191,6 +1195,9 @@ const STORED_MESSAGE_ATTACHMENT_ARRAY_SCOPES: readonly ContentTraversalScope[] =
 const STORED_MESSAGE_TOOL_CALL_ARRAY_SCOPES: readonly ContentTraversalScope[] = [
   { source: 'tool_argument', fields: ['name', 'arguments', 'output'] },
 ];
+const STORED_MESSAGE_TOOL_INPUT_ARRAY_SCOPES: readonly ContentTraversalScope[] = [
+  { source: 'tool_argument', fields: ['arguments'] },
+];
 const STORED_MESSAGE_QUOTE_ARRAY_SCOPES: readonly ContentTraversalScope[] = [
   { source: 'message', fields: ['quote'] },
 ];
@@ -1692,6 +1699,23 @@ function extractStoredMessageContentWithBudget(
             'arguments',
             `stored-message.content.${index}.tool-call.arguments`,
             `/content/${index}/tool_call/arguments`,
+          );
+          /** What a person answered is an argument of the tool that asked. */
+          withReservedTraversalWork(1, () =>
+            visitBoundedArray(
+              captureBoundedArray<{ readonly answer?: unknown }>(
+                toolCall?.inputs,
+                STORED_MESSAGE_TOOL_INPUT_ARRAY_SCOPES,
+              ),
+              STORED_MESSAGE_TOOL_INPUT_ARRAY_SCOPES,
+              (input, at) =>
+                addToolValue(
+                  input?.answer,
+                  'arguments',
+                  `stored-message.content.${index}.tool-call.input.${at}`,
+                  `/content/${index}/tool_call/inputs/${at}/answer`,
+                ),
+            ),
           );
           addToolValue(
             toolCall?.function?.name,

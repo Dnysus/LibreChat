@@ -5,13 +5,23 @@ import { cn } from '~/utils';
 
 interface TableProps extends React.HTMLAttributes<HTMLTableElement> {
   unwrapped?: boolean;
+  /** Uses separated borders with zero spacing so sticky header cells stay flush at every scale. */
+  separated?: boolean;
 }
 
 const Table: React.ForwardRefExoticComponent<TableProps & React.RefAttributes<HTMLTableElement>> =
   React.forwardRef<HTMLTableElement, TableProps>(
-    ({ className, unwrapped = false, ...props }, ref) => {
+    ({ className, unwrapped = false, separated = false, ...props }, ref) => {
       const tableElement = (
-        <table ref={ref} className={cn('w-full caption-bottom text-sm', className)} {...props} />
+        <table
+          ref={ref}
+          className={cn(
+            'w-full caption-bottom text-sm',
+            separated && 'border-separate border-spacing-0',
+            className,
+          )}
+          {...props}
+        />
       );
 
       if (unwrapped) {
@@ -26,7 +36,8 @@ Table.displayName = 'Table';
 interface TableHeaderProps extends React.HTMLAttributes<HTMLTableSectionElement> {
   sticky?: boolean;
   /**
-   * The header row's fill, on by default so column names read as a header in any theme. A table
+   * The header row's fill, on by default so column names read as a header in any theme. A sticky
+   * header takes the column-header fill instead, which hides the rows scrolling beneath it. A table
    * whose header cells paint their own opaque fill turns it off, so a translucent cell state
    * (a column being resized) still shows the surface behind the table.
    */
@@ -36,14 +47,25 @@ interface TableHeaderProps extends React.HTMLAttributes<HTMLTableSectionElement>
 const tableHeaderVariants = cva('', {
   variants: {
     sticky: {
-      true: 'sticky top-0 z-50',
+      /** Pin both <thead> and each <th> so sticky geometry stays flush on separated-border tables
+       *  and each cell's ::before seals any subpixel seam above it at fractional device-pixel ratios. */
+      true: 'sticky top-0 z-10 [&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:before:pointer-events-none [&_th]:before:absolute [&_th]:before:inset-x-0 [&_th]:before:-top-0.5 [&_th]:before:bottom-full [&_th]:before:content-[""]',
       false: '',
     },
     filled: {
-      true: 'bg-surface-secondary',
+      true: '',
       false: '',
     },
   },
+  compoundVariants: [
+    { sticky: false, filled: true, className: 'bg-surface-secondary' },
+    {
+      sticky: true,
+      filled: true,
+      className:
+        'bg-table-header-fill [&_th]:bg-table-header-fill [&_th]:before:bg-table-header-fill',
+    },
+  ],
 });
 
 const TableHeader: React.ForwardRefExoticComponent<
@@ -121,7 +143,7 @@ const tableHeadVariants = cva('', {
   variants: {
     size: {
       default: '',
-      sm: 'h-auto px-2 py-theme-table-cell-compact text-xs sm:px-4 [&:has([role=checkbox])]:ps-2.5 sm:[&:has([role=checkbox])]:ps-4',
+      sm: 'h-auto px-2 py-theme-table-cell-compact sm:px-4 [&:has([role=checkbox])]:ps-2.5 sm:[&:has([role=checkbox])]:ps-4',
       compact: 'h-theme-table-head-compact py-theme-table-cell-compact',
       row: 'py-theme-table-cell-dense sm:py-theme-table-cell-compact',
     },

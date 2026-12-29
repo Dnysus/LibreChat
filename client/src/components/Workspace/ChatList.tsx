@@ -1,31 +1,50 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { atom, useStore } from 'jotai';
-import { MessagesSquare } from 'lucide-react';
-import { EmptyState, Spinner } from '@librechat/client';
+import { useTranslation } from 'react-i18next';
+import { EmptyState, SectionIcons } from '@librechat/client';
 import type { TConversation } from 'librechat-data-provider';
 import type { ReactNode } from 'react';
-import type { ChatSort } from '~/components/Conversations/chatFilters';
+import type { ChatTab, ChatSort } from '~/components/Conversations/chatFilters';
 import type { GridMeasurements } from '~/components/ui/VirtualGrid';
-import { isAlphabeticalSort } from '~/components/Conversations/chatFilters';
-import { GridHeading, NoMatches, VirtualGrid } from '~/components/ui';
-import { DateLabel } from '~/components/Conversations/Conversations';
+import type { TranslationKeys } from '~/hooks';
+import { formatProjectRelativeDate, resolveProjectTimestamp } from '~/components/Projects/format';
+import { runningChats } from '~/components/Conversations/running';
 import EdgeFades, { fadeInset } from '~/components/ui/EdgeFades';
-import ErrorDisplay from '~/components/Agents/ErrorDisplay';
+import { useRelativeClock } from '~/components/Projects/clock';
+import { useKeptFailure } from '~/hooks/useLoadFailure';
+import { useRefresh } from '~/components/ui/Refresh';
 import Convo from '~/components/Conversations/Convo';
-import { cn, groupConversations } from '~/utils';
+import LoadError from '~/components/ui/LoadError';
 import { useActiveJobs } from '~/data-provider';
+import { VirtualGrid } from '~/components/ui';
+import { RowSkeletons } from './Skeletons';
 import { useLocalize } from '~/hooks';
+import { cn } from '~/utils';
 
-/** A tile is a 40px mark beside three lines of text, plus its padding. */
-const TILE_HEIGHT = 88;
+/** A row is one 44px line plus the list's 1px gap. */
+const ROW_HEIGHT = 45;
+
+/** What an empty list says on each of the page's tabs. */
+const EMPTY: Record<ChatTab, TranslationKeys> = {
+  all: 'com_ui_no_chats',
+  pinned: 'com_ui_no_pinned_chats',
+  shared: 'com_ui_no_shared_chats',
+  archived: 'com_ui_no_archived_chats',
+};
 
 interface ChatListProps {
   conversations: TConversation[];
   sort: ChatSort;
+  /** The page's tab, for what an empty list says. */
+  tab?: ChatTab;
   isLoading: boolean;
+  /** Any request for the list is in flight, a Retry's included. */
+  isFetching: boolean;
   isFetchingNextPage: boolean;
   hasNextPage: boolean;
   isError: boolean;
+  /** Why it failed, so a refusal is not asked again by itself. */
+  error?: unknown;
   /** The mounted rows belong to a query that is still changing: a debounce in
    *  flight, or the previous filter's pages kept on screen until the next
    *  result arrives. Paging those rows would request the wrong cursor. */
@@ -36,16 +55,9 @@ interface ChatListProps {
   scrollKey: string;
   /** The search the list is narrowed by, for the empty state. */
   query?: string;
-  /** Pinned chats to lead the list under their own heading, kept out of the date groups.
-   *  Absent where pins should sort with the rest, as on the Pinned tab or a filtered list. */
-  pinnedConversations?: TConversation[];
-  onClearSearch?: () => void;
   onLoadMore: () => void;
   onRetry: () => void;
 }
-
-/** The heading pinned chats sit under; also the key DateLabel reads its name from. */
-const PINNED_CHATS_GROUP = 'com_ui_pinned';
 
 interface Place {
   /** The listing the place belongs to. */
@@ -53,7 +65,7 @@ interface Place {
   /** How far the reader had scrolled. */
   top: number;
   /** How tall each row had measured. Rows the reader scrolled past are not measured again, so an
-   *  offset alone lands on the rows `TILE_HEIGHT` puts there, not the ones they saw. */
+   *  offset alone lands on the rows `ROW_HEIGHT` puts there, not the ones they saw. */
   rows: GridMeasurements;
 }
 
@@ -65,26 +77,26 @@ const placeAtom = atom<Place>({ key: '', top: 0, rows: [] });
 const FRESH = { top: 0, rows: [] as GridMeasurements };
 
 function ChatList({
-  conversations,
+  conversations: loaded,
   sort,
+  tab = 'all',
   isLoading,
+  isFetching,
   isFetchingNextPage,
   hasNextPage,
   isError,
+  error,
   suspended,
   scrollKey,
   query = '',
-  pinnedConversations,
-  onClearSearch,
   onLoadMore,
   onRetry,
 }: ChatListProps) {
   const localize = useLocalize();
+  const { i18n } = useTranslation();
+  const locale = i18n?.language || undefined;
   const { data: activeJobsData } = useActiveJobs();
-  const activeJobIds = useMemo(
-    () => new Set(activeJobsData?.activeJobIds ?? []),
-    [activeJobsData?.activeJobIds],
-  );
+  const activeJobIds = useMemo(() => runningChats(activeJobsData), [activeJobsData]);
   const store = useStore();
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const scrollKeyRef = useRef(scrollKey);
@@ -92,7 +104,23 @@ function ChatList({
   /** The scroller reports 0 while it mounts, before the saved place is applied.
    *  Recording that 0 would replace the place saved for this same listing. */
   const restoredKeyRef = useRef<string | null>(null);
-  const hasRows = conversations.length > 0 || (pinnedConversations?.length ?? 0) > 0;
+  /** Pages are cut against live sort values, so a chat that moves past the cursor while
+   *  the list is open comes back on a later page; list it once, where it first arrived. */
+  const conversations = useMemo(() => {
+    const seen = new Set<string>();
+    return loaded.filter((convo) => {
+      const id = convo.conversationId;
+      if (id == null) {
+        return true;
+      }
+      if (seen.has(id)) {
+        return false;
+      }
+      seen.add(id);
+      return true;
+    });
+  }, [loaded]);
+  const hasRows = conversations.length > 0;
 
   /** Where the reader left the listing `key`, or a fresh list's top. */
   const savedPlace = useCallback(
@@ -142,26 +170,22 @@ function ChatList({
     [retainView],
   );
 
-  const groups = useMemo(() => {
-    if (pinnedConversations == null) {
-      return groupConversations(conversations, {
-        field: sort.field,
-        direction: sort.direction,
-        includePinned: true,
-      });
-    }
-    /* Pins lead the list; the dated groups below leave them out so none shows twice. */
-    const pinnedIds = new Set(pinnedConversations.map((convo) => convo.conversationId));
-    const rest = conversations.filter((convo) => !pinnedIds.has(convo.conversationId));
-    const dated = groupConversations(rest, {
-      field: sort.field,
-      direction: sort.direction,
-      includePinned: false,
-    });
-    return pinnedConversations.length > 0
-      ? [[PINNED_CHATS_GROUP, pinnedConversations] as (typeof dated)[number], ...dated]
-      : dated;
-  }, [conversations, pinnedConversations, sort.direction, sort.field]);
+  /** Each row shows the instant the list is ordered by; a title order shows the last activity.
+   *  A chat archived before `archivedAt` was recorded is ordered by `createdAt` on the server. */
+  const timestamps = useMemo(
+    () =>
+      conversations.map((convo) => {
+        if (sort.field === 'archivedAt') {
+          return resolveProjectTimestamp(convo.archivedAt, convo.createdAt);
+        }
+        if (sort.field === 'createdAt') {
+          return resolveProjectTimestamp(convo.createdAt, convo.updatedAt);
+        }
+        return resolveProjectTimestamp(convo.updatedAt, convo.createdAt);
+      }),
+    [conversations, sort.field],
+  );
+  const now = useRelativeClock(timestamps);
 
   const onLoadMoreRef = useRef(onLoadMore);
   onLoadMoreRef.current = onLoadMore;
@@ -169,18 +193,10 @@ function ChatList({
 
   const place = savedPlace(scrollKey);
   const pageable = hasNextPage && !suspended && !isLoading;
-  const waitingForRows = !hasRows && (isLoading || suspended || (hasNextPage && !isError));
-
-  const errorCard = (
-    <div className="w-full pt-2 pb-5" role="alert">
-      <ErrorDisplay
-        error={localize('com_ui_chats_load_error')}
-        onRetry={onRetry}
-        isRetrying={isLoading || isFetchingNextPage}
-        context={{ searchQuery: query }}
-      />
-    </div>
-  );
+  const retry = useRefresh({ isError, isFetching, refetch: onRetry }, scrollKey);
+  const failure = useKeptFailure(error, retry);
+  const waitingForRows =
+    !hasRows && !failure && (isLoading || suspended || (hasNextPage && !isError));
 
   let body: ReactNode;
   if (waitingForRows) {
@@ -189,41 +205,40 @@ function ChatList({
        caller's retry has cleared a failure. */
     body = (
       <>
-        <div role="status" className="flex justify-center py-10">
-          <Spinner aria-label={localize('com_ui_loading')} />
-        </div>
+        <span className="sr-only" role="status">
+          {localize('com_ui_loading')}
+        </span>
+        <RowSkeletons icon={true} />
         {pageable && !isError && (
-          <VirtualGrid
-            label={localize('com_ui_chats')}
-            tiles={true}
-            hasMore={true}
-            onLoadMore={loadMore}
-          >
+          <VirtualGrid label={localize('com_ui_chats')} hasMore={true} onLoadMore={loadMore}>
             {[]}
           </VirtualGrid>
         )}
       </>
     );
-  } else if (isError && !hasRows) {
-    body = errorCard;
+  } else if (failure && !hasRows) {
+    body = (
+      <div className="flex h-full flex-col px-3">
+        <LoadError title={localize('com_ui_chats_load_error')} failure={failure} />
+      </div>
+    );
   } else if (!hasRows && query !== '') {
     body = (
-      <NoMatches
-        icon={MessagesSquare}
-        message={localize('com_ui_no_chats_match')}
-        onClear={onClearSearch}
+      <EmptyState
+        icon={SectionIcons.chats}
+        title={localize('com_ui_no_results_found')}
+        description={localize('com_ui_no_chats_match')}
       />
     );
   } else if (!hasRows) {
-    body = <EmptyState icon={MessagesSquare} description={localize('com_ui_workspace_no_chats')} />;
+    body = <EmptyState icon={SectionIcons.chats} title={localize(EMPTY[tab])} />;
   } else {
     body = (
       <>
         <VirtualGrid
           label={localize('com_ui_chats')}
-          tiles={true}
-          gap={2}
-          estimateSize={TILE_HEIGHT}
+          gap={1}
+          estimateSize={ROW_HEIGHT}
           hasMore={hasNextPage && !suspended}
           loading={isFetchingNextPage}
           disabled={isError}
@@ -232,39 +247,43 @@ function ChatList({
           initialMeasurements={place.rows}
           onMeasure={retainRows}
         >
-          {groups.flatMap(([groupName, convos], groupIndex) => [
-            <GridHeading key={`heading-${groupName}`}>
-              <div className={groupIndex === 0 ? 'pb-1' : 'pt-4 pb-1'}>
-                <DateLabel
-                  groupName={groupName}
-                  isFirst={true}
-                  isAlphabetical={isAlphabeticalSort(sort.field)}
-                  count={groupName === PINNED_CHATS_GROUP ? convos.length : undefined}
-                />
-              </div>
-            </GridHeading>,
-            ...convos.map((convo, index) => (
-              <Convo
-                key={convo.conversationId ?? `${groupName}-${index}`}
-                conversation={convo}
-                retainView={retainView}
-                toggleNav={openConversation}
-                isGenerating={activeJobIds.has(convo.conversationId ?? '')}
-                showProjectBadge
-              />
-            )),
-          ])}
+          {conversations.map((convo, index) => (
+            <Convo
+              key={convo.conversationId ?? `chat-${index}`}
+              conversation={convo}
+              retainView={retainView}
+              toggleNav={openConversation}
+              isGenerating={activeJobIds.has(convo.conversationId ?? '')}
+              date={
+                formatProjectRelativeDate(timestamps[index], {
+                  locale,
+                  now,
+                  justNowLabel: localize('com_ui_just_now'),
+                  yesterdayLabel: localize('com_ui_date_yesterday'),
+                }) ?? undefined
+              }
+            />
+          ))}
         </VirtualGrid>
-        {isError && errorCard}
+        {failure && (
+          <div className="px-3 pt-2 pb-5">
+            <LoadError beside title={localize('com_ui_chats_load_error')} failure={failure} />
+          </div>
+        )}
       </>
     );
   }
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    /* Rows reach past the column by their own inset, so their titles line up with the page's
+       name and their hover reaches beyond it. */
+    <div className="relative -mx-3 flex min-h-0 flex-1 flex-col">
       <div
         ref={scrollerRef}
-        className={cn('min-h-0 flex-1 overflow-y-auto', fadeInset)}
+        className={cn(
+          'min-h-0 flex-1 scrollbar-gutter-stable overflow-x-hidden overflow-y-auto',
+          fadeInset,
+        )}
         aria-busy={isLoading || isFetchingNextPage}
         onScroll={(event) => {
           if (restoredKeyRef.current === scrollKeyRef.current) {

@@ -9,6 +9,7 @@ import type {
   ChatFinalFrame,
   ChatSyncFrame,
   ChatErrorData,
+  ToolInputAnswer,
   UIMessageMetadata,
 } from 'librechat-data-provider';
 import type {
@@ -26,8 +27,9 @@ import type {
   ChatTransportError,
 } from './types';
 import { isRetryableNetworkError } from './resumable/start';
+import { markApproval, markToolInputs } from './pending';
+import { reportListenerError } from './listeners';
 import { SerialJobExecutor } from './executor';
-import { markApproval } from './pending';
 
 /**
  * Where a chat keeps its messages, status and error. AI SDK: `ChatState`. The app backs it with
@@ -340,19 +342,6 @@ const openUntilAborted = <T>(
     () => undefined,
   );
   return untilAborted(opening, signal);
-};
-
-/**
- * Reports a host listener's failure the way the DOM reports a throwing event listener, so one
- * faulty subscriber neither hides a change from the others nor interrupts the chat's transition.
- */
-const reportListenerError = (error: unknown): void => {
-  const { reportError } = globalThis as { reportError?: (error: unknown) => void };
-  if (reportError) {
-    reportError(error);
-    return;
-  }
-  console.error(error);
 };
 
 const streamingEvents = new Set<ChatEvent['type']>(['created', 'sync', 'step', 'text']);
@@ -1812,6 +1801,23 @@ export class Chat {
     await this.resume(action, { decisions });
   }
 
+  /** Answers what the tools of a pause asked, one answer for each waiting call. */
+  async submitToolInputs(
+    actionId: string,
+    inputs: Readonly<Record<string, ToolInputAnswer>>,
+  ): Promise<void> {
+    const action = this.action;
+    if (action?.actionId !== actionId || action.payload.type !== 'tool_input') {
+      throw new Error('The question is no longer pending');
+    }
+    this.assertNotResuming(action);
+    if (action.payload.requests.some(({ tool_call_id }) => !inputs[tool_call_id])) {
+      throw new Error('Every waiting tool call must be answered');
+    }
+    await this.resume(action, { inputs });
+    await this.setMessages((messages) => markToolInputs(messages, actionId, inputs));
+  }
+
   /** Submits a complete approval batch without resolving its cards before acknowledgement. */
   async submitToolApprovals(
     actionId: string,
@@ -2684,7 +2690,8 @@ export class Chat {
     action: Agents.PendingAction,
     resolution:
       | { decisions: Agents.ToolApprovalResolution[] }
-      | { answer?: string; answers?: Record<string, string> },
+      | { answer?: string; answers?: Record<string, string> }
+      | { inputs: Readonly<Record<string, ToolInputAnswer>> },
   ): Promise<void> {
     const { resume } = this.init.transport;
     if (!resume) {

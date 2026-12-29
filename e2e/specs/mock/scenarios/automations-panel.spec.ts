@@ -122,15 +122,15 @@ test.describe('automations side panel and workspace list', () => {
       .analyze();
     expect(panelScan.violations).toEqual([]);
 
-    // Search filters both schedules and event triggers, and Clear search restores them.
+    // Search filters both schedules and event triggers, and clearing the query restores them.
     const filter = panel.getByRole('textbox', { name: 'Search automations' });
     await filter.fill(scheduleName);
     await expect(scheduleRow).toBeVisible();
     await expect(subRow).toHaveCount(0);
 
     await filter.fill('no-such-automation-xyz');
-    await expect(panel.getByText('No automation matches these filters.')).toBeVisible();
-    await panel.getByText('Clear search').click();
+    await expect(panel.getByText('No automation matches these filters')).toBeVisible();
+    await filter.clear();
     await expect(scheduleRow).toBeVisible();
     await expect(subRow).toBeVisible();
 

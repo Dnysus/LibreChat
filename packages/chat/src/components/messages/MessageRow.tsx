@@ -14,6 +14,7 @@ import MessageTimestamp from './MessageTimestamp';
 import { getMessageRowWidthClass } from './width';
 import { NAV_CLEARANCE } from '../parts/rows';
 import HeaderLabel from './HeaderLabel';
+import PluginNotes from './PluginNotes';
 import MessageFiles from './Files';
 
 type MessageRowProps = {
@@ -230,7 +231,18 @@ export default function MessageRow({
                 {children}
               </div>
             )}
-            <div className={cn('w-full', isUserSide && ['flex justify-end', NAV_CLEARANCE.pad])}>
+            {isUserSide && !isEditing && (
+              <PluginNotes
+                notes={message?.pluginContext}
+                className={cn('print:hidden', NAV_CLEARANCE.pad)}
+              />
+            )}
+            <div
+              className={cn(
+                'w-full print:hidden',
+                isUserSide && ['flex justify-end', NAV_CLEARANCE.pad],
+              )}
+            >
               <RowReachProvider reach={reach}>{footer}</RowReachProvider>
             </div>
           </div>

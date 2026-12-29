@@ -1,5 +1,4 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { useAtom } from 'jotai';
+import { memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import copy from 'copy-to-clipboard';
 import { ChevronDown, Lightbulb } from 'lucide-react';
 import { ContentTypes, readableReasoning } from 'librechat-data-provider';
@@ -12,8 +11,9 @@ import {
   ThinkingLabel,
   useInViewport,
 } from './Thinking';
-import { toolPanelSpacingClassName, useReasoningDisclosure } from '../../react/parts/disclosure';
+import { toolPanelSpacingClassName, useReasoningExpansion } from '../../react/parts/disclosure';
 import useLazyCollapseBody from '../../react/parts/useLazyCollapseBody';
+import { ReplyContext, useKeptFocus } from '../../react/parts/memory';
 import { useMessagePartsHost } from '../../react/host';
 import { NAV_CLEARANCE, ROW_GLYPH_SLOT } from './rows';
 import useExpandCollapse from './useExpandCollapse';
@@ -162,11 +162,11 @@ const Reasoning: NamedExoticComponent<ReasoningProps> = memo((props: ReasoningPr
   const { useShowThinking, useMessage, useSmoothStreaming } = useMessagePartsHost();
   const showThinking = useShowThinking();
   const smoothStreaming = useSmoothStreaming();
-  const [expansionOverride, setIsExpanded] = useAtom(useReasoningDisclosure(partKeyIndex));
-  const [defaultExpanded] = useState(showThinking);
-  const isExpanded = expansionOverride ?? defaultExpanded;
+  const [isExpanded, setIsExpanded] = useReasoningExpansion(partKeyIndex, showThinking);
   const [isBarVisible, setIsBarVisible] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const partKey = useContext(ReplyContext)?.keyAt(partKeyIndex);
+  const setContainer = useKeptFocus(partKey == null ? undefined : `row:${partKey}`, containerRef);
   const {
     ref: headerRef,
     inViewport: headerInViewport,
@@ -230,7 +230,7 @@ const Reasoning: NamedExoticComponent<ReasoningProps> = memo((props: ReasoningPr
 
   return (
     <div
-      ref={containerRef}
+      ref={setContainer}
       className="group/reasoning"
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
@@ -259,14 +259,11 @@ const Reasoning: NamedExoticComponent<ReasoningProps> = memo((props: ReasoningPr
           role="group"
           aria-label={label}
           aria-hidden={!isExpanded || undefined}
-          className="part-expand"
+          className={classes('part-expand', nextType !== ContentTypes.THINK && 'pb-4')}
           data-expanded={isExpanded ? 'true' : 'false'}
           onTransitionEnd={handleTransitionEnd}
         >
-          <div
-            className={classes('overflow-hidden', nextType !== ContentTypes.THINK && 'pb-4')}
-            ref={expandRef}
-          >
+          <div className="overflow-hidden" ref={expandRef}>
             {shouldRenderBody && (
               <div className="relative">
                 <ThinkingContent
@@ -324,12 +321,12 @@ export const ReasoningCompact: NamedExoticComponent<ReasoningCompactProps> = mem
     const localize = useLocalize();
     const { useFontSize } = useMessagePartsHost();
     const fontSize = useFontSize();
-    const [expansionOverride, setIsExpanded] = useAtom(useReasoningDisclosure(partKeyIndex));
-    const [defaultExpanded] = useState(showThinking);
-    const isExpanded = expansionOverride ?? defaultExpanded;
+    const [isExpanded, setIsExpanded] = useReasoningExpansion(partKeyIndex, showThinking);
     const [isBarVisible, setIsBarVisible] = useState(false);
     const [isCopied, setIsCopied] = useState(false);
     const containerRef = useRef<HTMLDivElement>(null);
+    const partKey = useContext(ReplyContext)?.keyAt(partKeyIndex);
+    const setContainer = useKeptFocus(partKey == null ? undefined : `row:${partKey}`, containerRef);
     const {
       ref: headerRef,
       inViewport: headerInViewport,
@@ -385,7 +382,7 @@ export const ReasoningCompact: NamedExoticComponent<ReasoningCompactProps> = mem
 
     return (
       <div
-        ref={containerRef}
+        ref={setContainer}
         className="group/reasoning-compact"
         onMouseEnter={revealBar}
         onMouseLeave={hideBar}

@@ -25,6 +25,8 @@ import { MCPCommittedWriteError, MCPOAuthSecretReentryRequiredError } from '~/mc
 import { requireApiKeyReentryForRebinding } from '~/mcp/registry/reentry';
 import { normalizeLegacyHeaderMaps } from '~/mcp/registry/compat';
 import { AccessControlService } from '~/acl/accessControlService';
+import { withSecretMarks } from '~/mcp/sealed';
+import { markSecret } from '~/mcp/mark';
 
 /**
  * Regex patterns for credential/env placeholders that should not be allowed in user-provided configs.
@@ -110,6 +112,8 @@ function sanitizeUserManagedOAuthConfig(config: ParsedServerConfig): ParsedServe
     audience: _audience,
     forward_audience_on_refresh: _forwardAudienceOnRefresh,
     send_resource_parameter: _sendResourceParameter,
+    skip_offline_access_consent_prompt: _skipOfflineAccessConsentPrompt,
+    skip_issuer_check: _skipIssuerCheck,
     ...oauth
   } = config.oauth;
   return {
@@ -146,7 +150,11 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
   private _dbMethods: AllMethods;
   private _aclService: AccessControlService;
 
-  constructor(mongoose: typeof import('mongoose')) {
+  /** @param sealed This process cannot open a stored credential and holds its mark instead. */
+  constructor(
+    mongoose: typeof import('mongoose'),
+    private readonly sealed = false,
+  ) {
     if (!mongoose) {
       throw new Error('ServerConfigsDB requires mongoose instance');
     }
@@ -249,6 +257,30 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
     userId?: string,
     reservedServerNames?: Iterable<string>,
   ): Promise<AddServerResult> {
+    return this.create(serverName, config, userId, reservedServerNames);
+  }
+
+  /**
+   * Creates the server a marketplace listing materializes. It is stored like any user server but
+   * gets no OWNER row: nobody edits or shares it outside a new approved version, and the only ACL
+   * rows on it are the installers' VIEW grants. `authorId` names the publishing user for display.
+   */
+  public async addForListing(
+    config: ParsedServerConfig,
+    authorId: string,
+    listingId: string,
+    reservedServerNames?: Iterable<string>,
+  ): Promise<AddServerResult> {
+    return this.create('listing', config, authorId, reservedServerNames, listingId);
+  }
+
+  private async create(
+    serverName: string,
+    config: ParsedServerConfig,
+    userId?: string,
+    reservedServerNames?: Iterable<string>,
+    listingId?: string,
+  ): Promise<AddServerResult> {
     logger.debug(
       `[ServerConfigsDB.add] Creating DB-backed server from config title. Placeholder: ${serverName}; userId: ${userId}`,
     );
@@ -268,11 +300,15 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
       config: encryptedConfig,
       author: userId,
       reservedServerNames,
+      ...(listingId ? { listingId } : {}),
     });
     const created = {
       serverName: createdServer.serverName,
       config: await this.mapDBServerToParsedConfig(createdServer),
     };
+    if (listingId) {
+      return created;
+    }
     try {
       await this._aclService.grantPermission({
         principalType: PrincipalType.USER,
@@ -488,6 +524,9 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
         return {
           ...(await this.mapDBServerToParsedConfig(server)),
           consumeOnly: true,
+          conveyedBy: candidates
+            .filter((agent) => eligible.has(agent._id.toString()))
+            .map((agent) => agent.id),
         };
       }
       return undefined;
@@ -710,7 +749,11 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
    * Throws on failure to prevent storing plaintext secrets.
    */
   private async encryptConfig(config: ParsedServerConfig): Promise<ParsedServerConfig> {
-    let result = { ...config };
+    if (this.sealed) {
+      throw new Error('This process cannot store an MCP server');
+    }
+    const { secretMarks: _marks, ...server } = config;
+    let result: ParsedServerConfig = server;
 
     if (result.apiKey?.source === 'admin' && result.apiKey.key) {
       try {
@@ -747,8 +790,22 @@ export class ServerConfigsDB implements IServerConfigsRepositoryInterface {
    * Decrypts oauth.client_secret and apiKey.key (when source === 'admin').
    * Returns config without secret on failure (graceful degradation).
    */
-  private async decryptConfig(config: ParsedServerConfig): Promise<ParsedServerConfig> {
-    let result = { ...config };
+  private async decryptConfig({
+    secretMarks: _marks,
+    ...config
+  }: ParsedServerConfig): Promise<ParsedServerConfig> {
+    const apiKey = config.apiKey?.source === 'admin' && config.apiKey.key;
+    const clientSecret = config.oauth?.client_secret;
+    let result: ParsedServerConfig = { ...config };
+    if (apiKey || clientSecret) {
+      result.secretMarks = {
+        ...(apiKey && { apiKey: markSecret(apiKey) }),
+        ...(clientSecret && { clientSecret: markSecret(clientSecret) }),
+      };
+    }
+    if (this.sealed) {
+      return { ...withSecretMarks(result), secretMarks: result.secretMarks };
+    }
 
     if (result.apiKey?.source === 'admin' && result.apiKey.key) {
       try {

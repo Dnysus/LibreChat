@@ -52,7 +52,10 @@ function Header({
   }, [expanded]);
 
   return (
-    <div className="border-border-light flex h-14 shrink-0 items-center gap-2 border-b px-2">
+    <div
+      data-icon-motion-scope="sidebar"
+      className="border-border-light flex h-14 shrink-0 items-center gap-2 border-b px-2"
+    >
       <Button
         ref={closeRef}
         /**
@@ -74,7 +77,7 @@ function Header({
         className="shrink-0"
         onClick={() => onClose()}
       >
-        <SidebarIcon icon={Sidebar} className="icon-md rtl:-scale-x-100" />
+        <SidebarIcon icon={Sidebar} className="size-4 rtl:-scale-x-100" />
       </Button>
       <Switcher
         links={links}

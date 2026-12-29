@@ -1,13 +1,8 @@
 /* Keep label layout independent of the rail's changing width. The content stays
  * mounted so reversing the preference also reverses the fade without snapping. */
 [data-sidebar-shell] {
-  transition:
-    width var(--sidebar-navigation-duration, 300ms)
-      var(--sidebar-navigation-easing, cubic-bezier(0.32, 0.72, 0, 1)),
-    min-width var(--sidebar-navigation-duration, 300ms)
-      var(--sidebar-navigation-easing, cubic-bezier(0.32, 0.72, 0, 1)),
-    max-width var(--sidebar-navigation-duration, 300ms)
-      var(--sidebar-navigation-easing, cubic-bezier(0.32, 0.72, 0, 1));
+  transition: width var(--sidebar-navigation-duration, 300ms)
+    var(--sidebar-navigation-easing, cubic-bezier(0.32, 0.72, 0, 1));
 }
 
 [data-sidebar-panel-fade='open'] {
@@ -150,6 +145,8 @@
 
 [data-sidebar-shell][data-sidebar-transition='none'],
 [data-sidebar-shell][data-sidebar-transition='none'] [data-sidebar-panel-fade],
+[data-sidebar-shell][data-sidebar-resizing],
+[data-sidebar-shell][data-sidebar-resizing] [data-sidebar-panel-fade],
 [data-sidebar-panel-fade][data-sidebar-transition='none'],
 [data-sidebar-labels][data-sidebar-transition='none'],
 [data-sidebar-labels][data-sidebar-transition='none'] [data-sidebar-usage],

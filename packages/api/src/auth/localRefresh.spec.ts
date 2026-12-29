@@ -26,7 +26,7 @@ beforeAll(async () => {
   process.env.JWT_SECRET = process.env.JWT_SECRET ?? 'access-secret';
   process.env.JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET ?? 'refresh-secret';
   mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
+  await mongoose.connect(mongoServer.getUri(), { autoIndex: false, autoCreate: false });
   createModels(mongoose);
   methods = createMethods(mongoose);
 });
@@ -514,5 +514,22 @@ describe('createLocalRefreshHandler required enrollment', () => {
       undefined,
       undefined,
     );
+  });
+});
+
+describe('local refresh of a banned account', () => {
+  it.each([
+    ['refuses a banned account', true, 401],
+    ['refreshes an account that is not banned', false, 200],
+  ])('%s', async (_label, banned, status) => {
+    const userId = await createUser();
+    const { refreshToken } = await methods.createSession(userId);
+    const isBanned = jest.fn().mockResolvedValue(banned);
+
+    const sent = await refresh(createDeps({ isBanned }), refreshToken);
+
+    expect(isBanned).toHaveBeenCalledWith(userId);
+    expect(sent.status).toBe(status);
+    expect(accessToken(sent) == null).toBe(banned);
   });
 });

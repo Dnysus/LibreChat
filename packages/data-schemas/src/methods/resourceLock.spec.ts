@@ -1,8 +1,9 @@
-import mongoose from 'mongoose';
+import mongoose, { Mongoose } from 'mongoose';
 import { createModels, createMethods } from '..';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import type { ResourceLockMethods, ResourceLockAcquireData, ResourceLockReleaseData } from '..';
 import type { LeaseHarness } from '~/contracts/lease';
+import { createProcessPresenceMethods } from './processPresence';
 import { createResourceLockModel } from '~/models/resourceLock';
 import { describeLeaseConformance } from '~/contracts/lease';
 import { createResourceLockMethods } from './resourceLock';
@@ -271,6 +272,64 @@ describe('resource lease Mongo adapter', () => {
     expect(await methods.acquireResourceLock(lock)).toBe(true);
   });
 
+  it.each(['init', 'createIndexes'] as const)(
+    'recovers on a later call while the first %s() never settles',
+    async (step) => {
+      const stalled = new Promise<never>(() => undefined);
+      const spy = jest.spyOn(models[0], step);
+      if (step === 'init') {
+        /** Mongoose returns the same memoized promise from every init() call. */
+        spy.mockReturnValue(stalled);
+      } else {
+        spy.mockReturnValueOnce(stalled);
+      }
+      const methods = createResourceLockMethods(instances[0], readTime);
+      const lock = { key: 'stalled', ownerId: 'a', ttlMs: 30_000 };
+      await expect(
+        methods.acquireResourceLock({ ...lock, indexBuildWaitMs: 25 }),
+      ).rejects.toMatchObject({ code: 'RESOURCE_LOCK_INDEXES_NOT_READY' });
+      /** Timers can fire a millisecond before the wall clock reaches the deadline. */
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(await methods.acquireResourceLock(lock)).toBe(true);
+    },
+  );
+
+  it('completes the bootstrap once a build that outlasted one wait is replaced', async () => {
+    jest.spyOn(models[0], 'createIndexes').mockReturnValueOnce(new Promise<never>(() => undefined));
+    const methods = createResourceLockMethods(instances[0]);
+
+    const role = await methods.withUserBootstrapLock(
+      async (fence) => {
+        await fence();
+        return 'ADMIN';
+      },
+      { waitMs: 5_000, indexBuildWaitMs: 1_000 },
+    );
+
+    expect(role).toBe('ADMIN');
+    expect(await harness.read('user-bootstrap')).toBeNull();
+  });
+
+  it('serves callers waiting on a replacement once the slow first build finishes', async () => {
+    let finish!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    jest
+      .spyOn(models[0], 'createIndexes')
+      .mockReturnValueOnce(slow)
+      .mockReturnValueOnce(new Promise<never>(() => undefined));
+    const methods = createResourceLockMethods(instances[0], readTime);
+    const lock = { key: 'slow', ownerId: 'a', ttlMs: 30_000 };
+    await expect(
+      methods.acquireResourceLock({ ...lock, indexBuildWaitMs: 25 }),
+    ).rejects.toMatchObject({ code: 'RESOURCE_LOCK_INDEXES_NOT_READY' });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const waiting = methods.acquireResourceLock(lock);
+    finish();
+    expect(await waiting).toBe(true);
+  });
+
   it.each([undefined, 4_000])(
     '@scenario:index-wait caps readiness at the configured or default deadline (%s)',
     async (indexBuildWaitMs) => {
@@ -305,4 +364,44 @@ describe('resource lease Mongo adapter', () => {
       expect(await harness.read(lock.key)).toBeNull();
     },
   );
+});
+
+describe('process presence', () => {
+  const connection = new Mongoose();
+  let database: MongoMemoryServer;
+  beforeAll(async () => {
+    database = await MongoMemoryServer.create();
+    await connection.connect(database.getUri());
+  });
+  afterAll(async () => {
+    await connection.disconnect();
+    await database.stop();
+  });
+
+  it('calls only a recorded process gone, once its lease and the grace ran out', async () => {
+    const presence = createProcessPresenceMethods(connection);
+
+    await presence.renewProcessPresence('died', -1_000);
+    await presence.renewProcessPresence('late', -1);
+    await presence.renewProcessPresence('lives', 60_000);
+    await presence.removeGoneProcess('lives', 0);
+
+    expect(await presence.isProcessGone('lives', 0)).toBe(false);
+    expect(await presence.isProcessGone('never-recorded', 0)).toBe(false);
+    expect(await presence.isProcessGone('late', 500)).toBe(false);
+    expect(await presence.isProcessGone('died', 500)).toBe(true);
+    expect(await presence.listGoneProcesses(500)).toEqual(['died']);
+    // Silent for longer than its lease, it says so when it comes back.
+    expect(await presence.renewProcessPresence('died', 60_000)).toBe(false);
+    expect(await presence.isProcessGone('died', 0)).toBe(false);
+  });
+
+  it('keeps what a later renewal wrote when an earlier one arrives after it', async () => {
+    const presence = createProcessPresenceMethods(connection);
+    expect(await presence.renewProcessPresence('old', 60_000)).toBe(false);
+
+    expect(await presence.renewProcessPresence('old', -1)).toBe(true);
+
+    expect(await presence.isProcessGone('old', 0)).toBe(false);
+  });
 });

@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isReservedTenantId, SYSTEM_TENANT_ID } from '@librechat/data-schemas';
 import {
-  Calculator,
   CalculatorToolName,
   Providers,
   ToolResultProtectionError,
@@ -25,8 +24,10 @@ import type {
 import type { StructuredToolInterface } from '@librechat/agents/langchain/tools';
 import type { DestinationWrite, TCustomConfig } from 'librechat-data-provider';
 import type { BaseMessage } from '@librechat/agents/langchain/messages';
+import type { MCPSignInRunner } from '~/mcp/signin';
 import type { ServerRequest } from '~/types';
 import { createPatternContentInspector } from './detectors/pattern';
+import { BoundedCalculator } from '~/tools/calculator';
 import { runOutsideTracing } from '~/utils/tracing';
 
 type Policy = NonNullable<NonNullable<TCustomConfig['outputProtection']>['toolText']>;
@@ -181,12 +182,15 @@ export function assertCalculatorSurface(
 
 /** The exact built-in's body does not enter LangChain's raw tool-end callback path. */
 async function invokeProtectedCalculator(tool: unknown, input: string): Promise<string> {
-  if (!(tool instanceof Calculator) || Object.getPrototypeOf(tool) !== Calculator.prototype) {
+  if (
+    !(tool instanceof BoundedCalculator) ||
+    Object.getPrototypeOf(tool) !== BoundedCalculator.prototype
+  ) {
     throw new ToolResultProtectionError('unsupported');
   }
   let result: unknown;
   try {
-    result = await runOutsideTracing(() => Calculator.prototype._call.call(tool, input));
+    result = await runOutsideTracing(() => BoundedCalculator.prototype._call.call(tool, input));
   } catch {
     throw new ToolResultProtectionError('unavailable');
   }
@@ -194,7 +198,7 @@ async function invokeProtectedCalculator(tool: unknown, input: string): Promise<
   return result;
 }
 
-export type ToolBatchLoader = (
+export type ToolBatchLoader = ((
   toolNames: string[],
   agentId?: string,
   /** Immutable run configuration available before deferred tools connect. */
@@ -209,7 +213,22 @@ export type ToolBatchLoader = (
   loadedTools: StructuredToolInterface[];
   /** Additional configurable properties to merge (e.g., userMCPAuthMap) */
   configurable?: Record<string, unknown>;
-}>;
+  /** The batch's MCP sign-in tools, which the host runs itself instead of loading. */
+  mcpSignIns?: ReadonlyMap<string, MCPSignInRunner>;
+  /** The batch's MCP tools that the executing agent was not given. */
+  mcpRefused?: ReadonlySet<string>;
+  /** The batch's other tools that the executing agent was not given. */
+  refused?: ReadonlySet<string>;
+  /** The batch's tools that must not run this time, each with what the model is told. */
+  unavailable?: ReadonlyMap<string, string>;
+}>) & {
+  /** Those of the names that the executing agent was given, whether or not they load. */
+  given?: (
+    toolNames: readonly string[],
+    agentId?: string,
+    executionContext?: SubagentExecutionContext,
+  ) => string[];
+};
 
 type Blocked = (call: ToolCallRequest, req: ServerRequest | undefined, content?: string) => boolean;
 const calculatorLoaders = new WeakMap<

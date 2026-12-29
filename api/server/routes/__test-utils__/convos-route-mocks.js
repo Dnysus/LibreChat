@@ -150,6 +150,9 @@ module.exports = {
         .resolveConversationListFilters,
     ),
     resolveImportMaxFileSize: jest.fn(() => 262144000),
+    createLegacyImportUploadMiddleware: jest.fn(
+      (uploadSingle) => (req, res, next) => uploadSingle(req, res, next),
+    ),
     createAxiosInstance: jest.fn(() => ({
       get: jest.fn(),
       post: jest.fn(),
@@ -181,6 +184,7 @@ module.exports = {
     createPullRequestLookup: jest.fn(() => jest.fn()),
     createPullRequestLookupStore: jest.fn(() => undefined),
     createPullRequestUserTokenFromEnv: jest.fn(() => undefined),
+    createIntegrationPullRequestToken: ({ fallback }) => fallback,
     createConversationPullRequestsHandler: jest.fn(() => jest.fn()),
     createConversationPullRequestHandler: jest.fn(
       () => (_req, res) => res.status(200).json({ pullRequest: null }),
@@ -248,11 +252,18 @@ module.exports = {
       });
       return markConvoUnreadHandler;
     }),
+    deleteAllOwnerConversations: jest.requireActual(
+      '../../../../packages/api/src/conversations/deleteAll.ts',
+    ).deleteAllOwnerConversations,
     deleteConvoSharedLinksWithCleanup: jest.fn(),
     deleteAllSharedLinksWithCleanup: jest.fn(),
     deleteAgentCheckpoints,
     deleteOwnedAgentCheckpoints,
     openCheckpointDeletion,
+    openChatFiles: (_req, db) => ({
+      deleteConvos: (...args) => db.deleteConvos(...args),
+      settle: async (result) => result,
+    }),
     isConversationImportError: jest.fn((error) => error?.name === 'ConversationImportError'),
     ...overrides,
   }),

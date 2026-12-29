@@ -1723,13 +1723,14 @@ export default function SubagentThreadPanel({
       role={isMobile ? 'dialog' : 'region'}
       aria-modal={isMobile || undefined}
       aria-label={localize('com_ui_subagent_thread_panel')}
+      data-chat-sheet={isMobile ? '' : undefined}
       className="bg-surface-primary-alt text-text-primary relative flex h-full w-full flex-col overflow-hidden"
     >
       {/* The main chat header's own shape: a 3.25rem bar that floats over the
           thread and fades into it, so the conversation scrolls under it and
           more of it is on screen. Gradient stops track THIS surface rather
           than the chat's, since the panel sits on its own background. */}
-      <header className="from-surface-primary-alt via-surface-primary-alt/70 text-text-primary absolute top-0 z-10 flex h-[3.25rem] w-full items-center gap-2 bg-gradient-to-b to-transparent p-2 font-semibold">
+      <header className="from-surface-primary-alt via-surface-primary-alt/70 text-text-primary absolute inset-x-0 top-0 z-10 flex h-[3.25rem] items-center gap-2 bg-gradient-to-b to-transparent p-2 font-semibold">
         {actorOptions.length > 1 ? (
           /* The agent builder's picker, so switching actors here reads as the
              same control as every other agent selection in the app — avatar,
@@ -1837,7 +1838,7 @@ export default function SubagentThreadPanel({
            two end on one line when the panel is open beside the thread. */
         <div className={cn('shrink-0 px-3 pt-2', clearsFooter ? 'pb-10' : 'pb-4')}>
           {transientControl?.status === 'failed' && (
-            <Alert variant="error" className="mb-2 flex items-center">
+            <Alert variant="error" className="mb-2">
               <span className="me-2 min-w-0 flex-1">
                 {localize(failedControlLocaleKey(transientControl.reason))}
               </span>

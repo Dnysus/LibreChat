@@ -1,16 +1,21 @@
 import { memo, useCallback, useId, useMemo, useRef, useState } from 'react';
 import * as Ariakit from '@ariakit/react';
+import { getProviderName } from '@librechat/chat';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
+import { PermissionTypes, Permissions } from 'librechat-data-provider';
 import { BookmarkFilledIcon, BookmarkIcon } from '@radix-ui/react-icons';
-import { alternateName, PermissionTypes, Permissions } from 'librechat-data-provider';
 import {
+  EmptyState,
   TooltipAnchor,
   useMenuEscape,
   buttonVariants,
   disabledInkClasses,
   usePopoverZIndex,
+  dropdownRowClasses,
 } from '@librechat/client';
 import {
+  SearchX,
+  Bookmark,
   Archive,
   ArrowDownAZ,
   ArrowUpDown,
@@ -64,13 +69,12 @@ import useDirection, { inlineSide } from '~/hooks/Nav/useDirection';
 import MinimalIcon from '~/components/Endpoints/MinimalIcon';
 import { cn } from '~/utils';
 
-const itemClassName =
-  'flex w-full cursor-pointer select-none items-center gap-2 rounded-lg px-2 py-2 text-sm text-text-primary outline-hidden data-[active-item]:bg-surface-hover md:py-1.5';
+const itemClassName = cn(dropdownRowClasses, 'select-none data-[active-item]:bg-surface-hover');
 
 /** A property row: name on the left, its current value on the right, submenu behind it. */
 const rowClassName = cn(itemClassName, 'aria-expanded:bg-surface-hover');
 
-const groupLabelClassName = 'px-2 pb-1 pt-1.5 text-xs font-medium text-text-secondary';
+const groupLabelClassName = 'px-3 pb-1 pt-1.5 text-xs font-medium text-text-secondary md:px-2.5';
 
 /** Keeps every row's label on the same x, checked or not. */
 const CheckSlot = ({ checked }: { checked: boolean }) =>
@@ -97,7 +101,7 @@ const Choice = ({ label, icon, checked, onSelect }: ChoiceProps) => (
     onClick={onSelect}
     className={itemClassName}
   >
-    <span className="text-text-secondary shrink-0" aria-hidden="true">
+    <span className="text-text-secondary me-2 shrink-0" aria-hidden="true">
       {icon}
     </span>
     <span className="truncate">{label}</span>
@@ -125,7 +129,7 @@ const Toggle = ({ label, icon, checked, onSelect, disabled = false }: ToggleProp
     accessibleWhenDisabled={true}
     className={cn(itemClassName, 'aria-disabled:cursor-not-allowed aria-disabled:opacity-50')}
   >
-    <span className="text-text-secondary shrink-0" aria-hidden="true">
+    <span className="text-text-secondary me-2 shrink-0" aria-hidden="true">
       {icon}
     </span>
     <span className="truncate">{label}</span>
@@ -190,7 +194,7 @@ const PropertyRow = ({
         data-testid={testId}
         className={rowClassName}
       >
-        <span className="text-text-secondary shrink-0" aria-hidden="true">
+        <span className="text-text-secondary me-2 shrink-0" aria-hidden="true">
           {icon}
         </span>
         <span className="shrink-0">{label}</span>
@@ -207,6 +211,7 @@ const PropertyRow = ({
         portal={true}
         gutter={4}
         shift={-8}
+        overlap={true}
         unmountOnHide={true}
         initialFocus={initialFocus}
         onFocus={handleFocus}
@@ -244,24 +249,97 @@ const DirectionGlyph = ({ direction }: { direction: ChatSortDirection }) => (
   </span>
 );
 
+type ListStatusProps = {
+  errorKey: TranslationKeys;
+  loadingKey: TranslationKeys;
+  testId: string;
+  failed: boolean;
+  fetching: boolean;
+  onRetry: () => void;
+};
+
+/**
+ * Stands in for a submenu's list until it arrives. Neither list is sure to be asked for again
+ * on its own, so a failed first load would otherwise leave the submenu empty until a reload.
+ * Retry stays mounted, disabled, while its request runs, so the keyboard focus it holds is
+ * not dropped.
+ */
+const ListStatus = ({
+  errorKey,
+  loadingKey,
+  testId,
+  failed,
+  fetching,
+  onRetry,
+}: ListStatusProps) => {
+  const localize = useLocalize();
+  const loading = !failed || fetching;
+  return (
+    <>
+      <Ariakit.MenuItem
+        disabled={true}
+        accessibleWhenDisabled={true}
+        className={cn(itemClassName, 'text-text-secondary cursor-default')}
+        data-testid={testId}
+      >
+        <span className="text-xs" aria-live="polite">
+          {localize(loading ? loadingKey : errorKey)}
+        </span>
+      </Ariakit.MenuItem>
+      {failed && (
+        <Ariakit.MenuItem
+          hideOnClick={false}
+          disabled={fetching}
+          accessibleWhenDisabled={true}
+          onClick={onRetry}
+          className={cn(
+            itemClassName,
+            'aria-disabled:cursor-not-allowed aria-disabled:opacity-50',
+            disabledInkClasses,
+          )}
+        >
+          <RotateCcw className="text-text-secondary size-4 shrink-0" aria-hidden="true" />
+          <span className="truncate">{localize('com_ui_retry')}</span>
+        </Ariakit.MenuItem>
+      )}
+    </>
+  );
+};
+
 /** Bookmarks are their own query and their own permission, so they mount with the
  *  open menu rather than with the sidebar. */
 const BookmarkChoices = memo(() => {
   const localize = useLocalize();
   const tags = useAtomValue(chatFilterTagsAtom);
   const toggleTag = useSetAtom(toggleChatFilterTagAtom);
-  const { data } = useGetConversationTags();
+  const { data, isError, errorUpdatedAt, isFetching, refetch } = useGetConversationTags();
+  /** A retry puts the query back to loading, so the last failure keeps this up until it answers. */
+  const failed = data === undefined && (isError || errorUpdatedAt > 0);
 
   const bookmarks = useMemo(() => selectableBookmarks(data, tags), [data, tags]);
 
+  const status = failed && (
+    <ListStatus
+      errorKey="com_ui_bookmarks_load_error"
+      loadingKey="com_ui_loading"
+      testId="chat-filter-bookmarks-status"
+      failed={true}
+      fetching={isFetching}
+      onRetry={() => void refetch()}
+    />
+  );
+
+  /* The choices already made stay listed above a failure, so each can be switched off. */
   if (bookmarks.length === 0) {
     return (
-      <Ariakit.MenuItem
-        disabled={true}
-        className={cn(itemClassName, 'text-text-secondary cursor-default')}
-      >
-        <span className="truncate text-xs">{localize('com_ui_no_bookmarks_title')}</span>
-      </Ariakit.MenuItem>
+      status || (
+        <Ariakit.MenuItem
+          disabled={true}
+          className={cn(itemClassName, 'text-text-secondary cursor-default')}
+        >
+          <EmptyState icon={Bookmark} title={localize('com_ui_no_bookmarks_title')} />
+        </Ariakit.MenuItem>
+      )
     );
   }
 
@@ -278,7 +356,7 @@ const BookmarkChoices = memo(() => {
             onClick={() => toggleTag(bookmark.tag)}
             className={itemClassName}
           >
-            <span className="text-text-secondary shrink-0" aria-hidden="true">
+            <span className="text-text-secondary me-2 shrink-0" aria-hidden="true">
               {checked ? (
                 <BookmarkFilledIcon className="size-4" />
               ) : (
@@ -292,6 +370,7 @@ const BookmarkChoices = memo(() => {
           </Ariakit.MenuItem>
         );
       })}
+      {status}
     </>
   );
 });
@@ -370,55 +449,6 @@ const EndpointLimitNote = ({ limit }: { limit: number }) => {
   );
 };
 
-type EndpointsStatusProps = {
-  failed: boolean;
-  fetching: boolean;
-  onRetry: () => void;
-};
-
-/**
- * Stands in for the endpoint list until it arrives. The endpoints query never refetches
- * on its own (`staleTime: Infinity`, no refetch on mount), so a failed first load would
- * otherwise leave this submenu empty until a reload. Retry stays mounted, disabled, while
- * its request runs, so the keyboard focus it holds is not dropped.
- */
-const EndpointsStatus = ({ failed, fetching, onRetry }: EndpointsStatusProps) => {
-  const localize = useLocalize();
-  const loading = !failed || fetching;
-  return (
-    <>
-      <Ariakit.MenuItem
-        disabled={true}
-        accessibleWhenDisabled={true}
-        className={cn(itemClassName, 'text-text-secondary cursor-default')}
-        data-testid="chat-filter-endpoints-status"
-      >
-        <span className="text-xs" aria-live="polite">
-          {localize(
-            loading ? 'com_ui_endpoint_filter_loading' : 'com_ui_endpoint_filter_load_error',
-          )}
-        </span>
-      </Ariakit.MenuItem>
-      {failed && (
-        <Ariakit.MenuItem
-          hideOnClick={false}
-          disabled={fetching}
-          accessibleWhenDisabled={true}
-          onClick={onRetry}
-          className={cn(
-            itemClassName,
-            'aria-disabled:cursor-not-allowed aria-disabled:opacity-50',
-            disabledInkClasses,
-          )}
-        >
-          <RotateCcw className="text-text-secondary size-4 shrink-0" aria-hidden="true" />
-          <span className="truncate">{localize('com_ui_retry')}</span>
-        </Ariakit.MenuItem>
-      )}
-    </>
-  );
-};
-
 /** The endpoints this deployment actually serves, named the way the rest of the app
  *  names them. A chat matches if it used any of the chosen ones. */
 const EndpointFacet = memo(() => {
@@ -443,9 +473,9 @@ const EndpointFacet = memo(() => {
     () =>
       selectableEndpoints(endpointsConfig, selected, maxNameLength).map((endpoint) => ({
         value: endpoint,
-        label: (alternateName[endpoint] as string | undefined) ?? endpoint,
+        label: getProviderName(endpoint, localize),
       })),
-    [endpointsConfig, selected, maxNameLength],
+    [endpointsConfig, localize, selected, maxNameLength],
   );
 
   const value = useMemo(() => {
@@ -453,7 +483,7 @@ const EndpointFacet = memo(() => {
       return localize('com_ui_any');
     }
     if (selected.length === 1) {
-      return (alternateName[selected[0]] as string | undefined) ?? selected[0];
+      return getProviderName(selected[0], localize);
     }
     return localize('com_ui_selected_count', { count: selected.length });
   }, [localize, selected]);
@@ -488,7 +518,14 @@ const EndpointFacet = memo(() => {
           />
         ))}
         {pending && (
-          <EndpointsStatus failed={failed} fetching={isFetching} onRetry={() => refetch()} />
+          <ListStatus
+            errorKey="com_ui_endpoint_filter_load_error"
+            loadingKey="com_ui_endpoint_filter_loading"
+            testId="chat-filter-endpoints-status"
+            failed={failed}
+            fetching={isFetching}
+            onRetry={() => refetch()}
+          />
         )}
         {atLimit && limit != null && <EndpointLimitNote limit={limit} />}
       </Ariakit.MenuGroup>
@@ -654,7 +691,7 @@ const FilterFacets = ({
       selectableEndpoints(endpointsConfig, selectedEndpoints, endpointNameLimit).map(
         (endpoint) => ({
           id: `endpoint:${endpoint}`,
-          label: (alternateName[endpoint] as string | undefined) ?? endpoint,
+          label: getProviderName(endpoint, localize),
           checked: selectedEndpoints.includes(endpoint),
           disabled: endpointsAtLimit && !selectedEndpoints.includes(endpoint),
           multiple: true,
@@ -812,7 +849,7 @@ const FilterFacets = ({
               disabled={true}
               className={cn(itemClassName, 'text-text-secondary cursor-default')}
             >
-              <span className="truncate text-xs">{localize('com_ui_no_results_found')}</span>
+              <EmptyState icon={SearchX} title={localize('com_ui_no_results_found')} />
             </Ariakit.MenuItem>
           )}
         </>
@@ -875,7 +912,14 @@ const BookmarkFacet = () => {
  * `field` draws the trigger as a bordered square for a search bar, like the Prompts
  * filter, where the default is the quiet action that appears beside a section heading.
  */
-const ChatFilterMenu = ({ field = false }: { field?: boolean }) => {
+const ChatFilterMenu = ({
+  field = false,
+  status: showStatus = true,
+}: {
+  field?: boolean;
+  /** `false` where the page's own tabs choose between active and archived chats. */
+  status?: boolean;
+}) => {
   const localize = useLocalize();
   const menuId = useId();
   const zIndex = usePopoverZIndex();
@@ -950,14 +994,20 @@ const ChatFilterMenu = ({ field = false }: { field?: boolean }) => {
       ? localize('com_ui_none')
       : localize('com_ui_active_count', { count: narrowingCount });
 
-  const totalCount = activeCount + facetCount;
+  /** Without its row the view is the tabs' to show and to keep, so it neither counts here nor
+   *  resets with the rest. */
+  const hiddenStatus = !showStatus && status !== 'active';
+  const totalCount = activeCount + facetCount - (hiddenStatus ? 1 : 0);
 
   /** The header's Reset undoes the whole menu, sort and view included; the one inside
    *  Filter clears only what that submenu owns. */
   const resetAll = useCallback(() => {
     resetFilters();
     resetAllFacets();
-  }, [resetAllFacets, resetFilters]);
+    if (hiddenStatus) {
+      setStatus(status);
+    }
+  }, [hiddenStatus, resetAllFacets, resetFilters, setStatus, status]);
 
   const triggerLabel =
     totalCount > 0
@@ -977,9 +1027,11 @@ const ChatFilterMenu = ({ field = false }: { field?: boolean }) => {
             /** Matches the Projects heading's actions — it sits beside a section heading too. */
             className={cn(
               field
-                ? buttonVariants({ variant: 'outline-toggle', size: 'icon' })
+                ? buttonVariants({ variant: 'outline-toggle', size: 'icon-button-sm' })
                 : buttonVariants({ variant: 'section-action', size: 'icon-xs' }),
+              /** Active filters stay marked at rest, or the shortened list has no explanation. */
               !field &&
+                totalCount === 0 &&
                 'no-touch:opacity-0 no-touch:group-hover/section:opacity-100 no-touch:group-focus-within/section:opacity-100 no-touch:aria-expanded:opacity-100',
               'relative shrink-0',
               (isOpen || totalCount > 0) && 'bg-surface-active-alt text-text-primary',
@@ -1017,9 +1069,6 @@ const ChatFilterMenu = ({ field = false }: { field?: boolean }) => {
             onClick={resetAll}
             data-testid="chat-filter-reset-all"
             className={cn(
-              /** The size and radius of the chip the empty state offers, so the two
-               *  ways out of a filter are the same control in two places. It stays a
-               *  MenuItem: a button here would leave the menu's arrow keys behind. */
               buttonVariants({ variant: 'ghost', size: 'xs' }),
               'text-text-secondary cursor-pointer font-medium outline-hidden',
               'aria-disabled:hover:text-text-secondary aria-disabled:opacity-50',
@@ -1031,27 +1080,29 @@ const ChatFilterMenu = ({ field = false }: { field?: boolean }) => {
           </Ariakit.MenuItem>
         </div>
 
-        <PropertyRow
-          icon={<MessagesSquare className="size-4" />}
-          label={localize('com_ui_show')}
-          value={statusOption ? localize(statusOption.label) : ''}
-          testId="chat-filter-show"
-        >
-          <Ariakit.MenuGroup>
-            <Ariakit.MenuGroupLabel className={groupLabelClassName}>
-              {localize('com_ui_show')}
-            </Ariakit.MenuGroupLabel>
-            {STATUS_OPTIONS.map((option) => (
-              <Choice
-                key={option.value}
-                label={localize(option.label)}
-                icon={option.icon}
-                checked={status === option.value}
-                onSelect={() => setStatus(option.value)}
-              />
-            ))}
-          </Ariakit.MenuGroup>
-        </PropertyRow>
+        {showStatus && (
+          <PropertyRow
+            icon={<MessagesSquare className="size-4" />}
+            label={localize('com_ui_show')}
+            value={statusOption ? localize(statusOption.label) : ''}
+            testId="chat-filter-show"
+          >
+            <Ariakit.MenuGroup>
+              <Ariakit.MenuGroupLabel className={groupLabelClassName}>
+                {localize('com_ui_show')}
+              </Ariakit.MenuGroupLabel>
+              {STATUS_OPTIONS.map((option) => (
+                <Choice
+                  key={option.value}
+                  label={localize(option.label)}
+                  icon={option.icon}
+                  checked={status === option.value}
+                  onSelect={() => setStatus(option.value)}
+                />
+              ))}
+            </Ariakit.MenuGroup>
+          </PropertyRow>
+        )}
 
         <PropertyRow
           icon={<ArrowUpDown className="size-4" />}

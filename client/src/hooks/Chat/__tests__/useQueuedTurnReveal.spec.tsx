@@ -94,11 +94,21 @@ describe('selectQueuedTurnReveal', () => {
     ).toBeNull();
   });
 
-  it('skips rejected server rows and local rows ahead of the admissible successor', () => {
+  it('reveals nothing behind a failed row the server does not go past', () => {
+    const failed = serverRow({
+      id: 'q-failed',
+      clientRequestId: 'client-request-0',
+      server: { id: 'server-queue-0', status: 'rejected', errorCode: 'PREDECESSOR_FAILED' },
+    });
+    expect(selectQueuedTurnReveal(completedEnd(), [failed, serverRow()])).toBeNull();
+    expect(selectQueuedTurnReveal(completedEnd(), [serverRow(), failed])?.id).toBe('q-server');
+  });
+
+  it('skips rows the server never took and local rows ahead of the admissible successor', () => {
     const rejected = serverRow({
       id: 'q-rejected',
       clientRequestId: 'client-request-0',
-      server: { id: 'server-queue-0', status: 'rejected', revision: 0 },
+      server: { status: 'rejected' },
     });
     const local: QueuedMessage = { id: 'q-local', text: 'local first', createdAt: 5 };
     expect(selectQueuedTurnReveal(completedEnd(), [rejected, serverRow()])?.id).toBe('q-server');
@@ -247,6 +257,18 @@ describe('useQueuedTurnReveal', () => {
         manualSkills: ['skill'],
       }),
     );
+  });
+
+  it('records the message sent after a stop as the next user turn, and not one from before it', () => {
+    const stopped = completedEnd({ outcome: 'aborted' });
+    const { result, current } = setup();
+    act(() => result.current(serverRow(), stopped));
+    expect(current()).toBeNull();
+    act(() => result.current(serverRow({ afterStop: true }), stopped));
+    expect(current()).toMatchObject({
+      clientRequestId: 'client-request-1',
+      parentMessageId: RESPONSE_ID,
+    });
   });
 
   it('reveals once per boundary however often the drain re-observes it', () => {
@@ -424,6 +446,32 @@ describe('useQueuedTurnReveal', () => {
     act(() => {
       result.current(serverRow(), end);
       setReceipts([]);
+    });
+    expect(current()).toBeNull();
+  });
+
+  it('retires the duplicate after the job expires and only its terminal outcome remains', () => {
+    const { result, current, queryClient, setReceipts } = setup();
+    const end = completedEnd({ generationCreatedAt: 42, responseMessageId: 'queued-response' });
+    act(() => {
+      setReceipts([receipt({ status: 'claimed', expectedPredecessorCreatedAt: 41 })]);
+      result.current(serverRow(), end);
+    });
+    const terminal = { status: 'complete', createdAt: 42, userMessageId: 'queued-user' };
+    act(() => {
+      setReceipts([receipt({ status: 'admitted', effectivePredecessorCreatedAt: 41 })]);
+      queryClient.setQueryData(streamStatusQueryKey(CONVO_ID), {
+        active: false,
+        terminalOutcome: { ...terminal, responseMessageId: 'another-response' },
+      });
+    });
+    expect(current()).not.toBeNull();
+
+    act(() => {
+      queryClient.setQueryData(streamStatusQueryKey(CONVO_ID), {
+        active: false,
+        terminalOutcome: { ...terminal, responseMessageId: 'queued-response' },
+      });
     });
     expect(current()).toBeNull();
   });

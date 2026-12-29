@@ -35,6 +35,7 @@ jest.mock('~/hooks', () => ({
     values ? `${key}:${Object.values(values).join(',')}` : key,
   useHasAccess: () => true,
   useShareScopes: () => ({ canShare: true }),
+  useClockFormat: () => false,
   useSkillPermissions: () => ({
     isLoading: false,
     canEdit: mockCanEdit,
@@ -47,6 +48,7 @@ jest.mock('~/hooks/Nav/useDrawerViewport', () => ({ __esModule: true, default: (
 jest.mock('~/components/Chat/Menus/OpenSidebar', () => ({ __esModule: true, default: () => null }));
 
 jest.mock('~/data-provider', () => ({
+  useGetStartupConfig: () => ({ data: undefined }),
   useGetSkillQuery: () => ({
     data: mockSkill,
     isLoading: false,
@@ -73,6 +75,7 @@ jest.mock('../Settings', () => ({
 }));
 jest.mock('../Files', () => ({ __esModule: true, default: () => <div data-testid="files" /> }));
 jest.mock('../Details', () => ({ __esModule: true, default: () => <div data-testid="details" /> }));
+jest.mock('../History', () => ({ __esModule: true, default: () => null }));
 jest.mock('../Menu', () => ({ __esModule: true, default: () => <div data-testid="menu" /> }));
 jest.mock('../File', () => ({ __esModule: true, default: () => <div data-testid="file" /> }));
 jest.mock('../Preview', () => ({ __esModule: true, default: () => null }));
@@ -151,12 +154,13 @@ describe('SkillPage', () => {
     expect(screen.queryByRole('button', { name: 'com_ui_save' })).not.toBeInTheDocument();
   });
 
-  it('creates from an empty page and shows required-field errors on the label line', async () => {
+  it('keeps Create off while fields are empty, and names them when saved by shortcut', async () => {
     mockSkill = undefined;
     mount('new');
     expect(screen.queryByTestId('files')).not.toBeInTheDocument();
-    await userEvent.click(screen.getAllByRole('button', { name: 'com_ui_create' })[0]);
-    const name = screen.getByLabelText(/com_ui_name/);
+    expect(screen.getAllByRole('button', { name: 'com_ui_create' })[0]).toBeDisabled();
+    await userEvent.keyboard('{Control>}s{/Control}');
+    const name = await screen.findByLabelText(/com_ui_name/);
     const labelLine = name.parentElement?.firstElementChild as HTMLElement;
     expect(within(labelLine).getByRole('alert')).toHaveTextContent('com_ui_skill_name_required');
     expect(name).toHaveAttribute('aria-invalid', 'true');

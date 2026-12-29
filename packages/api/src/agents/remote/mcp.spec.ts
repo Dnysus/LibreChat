@@ -1,3 +1,5 @@
+import { ErrorTypes } from 'librechat-data-provider';
+import type { GenerationErrorConfig } from '~/agents/failures/terminal';
 import type { MCPLoadRequest } from './mcp';
 import {
   createResponseContext,
@@ -7,20 +9,30 @@ import {
 } from '~/agents/responses/service';
 import {
   getMCPLoad,
+  getMCPNote,
   endMCPLoad,
   refusedMCP,
   PreflightError,
   withRefusedMCP,
   noteMCPLoadFailure,
 } from '~/agents/authority/readiness';
+import {
+  createChunk,
+  sendFinalChunk,
+  createFirstChunk,
+  createOpenAIStreamTracker,
+} from '~/agents/openai/handlers';
 import { checkMCPLoad, asMCPLoadError, resolveMCPStrict, resolveEventMCPStrict } from './mcp';
 import { createErrorResponse, buildNonStreamingResponse } from '~/agents/openai/service';
 import { buildResponse, createResponseTracker } from '~/agents/responses/handlers';
-import { createChunk, createFirstChunk } from '~/agents/openai/handlers';
+import { getInitializationFailure } from '~/agents/failures/initialization';
+import { getUserFacingGenerationError } from '~/agents/failures/terminal';
 import { AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE } from '~/agents/errors';
 import { restoreExecutionContext } from '~/agents/authority/context';
 import { OpenIDReauthRequiredError } from '~/utils/oidc';
 import { getMCPRequestContext } from '~/mcp/request';
+import { asTurn } from '~/agents/chat/turn.helper';
+import { IssuerError } from '~/mcp/oauth/issuer';
 
 const deployment = (mcpStrict?: boolean) => ({
   endpoints: { agents: { remoteApi: mcpStrict == null ? {} : { mcpStrict } } },
@@ -37,7 +49,7 @@ function loaded(req: MCPLoadRequest): MCPLoadRequest {
 
 const event = (source: Record<string, unknown>): MCPLoadRequest => ({
   user: { id: 'owner' },
-  _isAgentTrigger: true,
+  ...asTurn({ triggered: true }),
   body: {
     agent_id: 'agent_a',
     clientRequestId: 'trigger_abc',
@@ -184,13 +196,18 @@ describe('asMCPLoadError', () => {
     const req: MCPLoadRequest = { user: { id: 'owner' }, apiKeyId: 'key-1', apiKeyMCPStrict: true };
     await resolveMCPStrict(req, null, none);
     const context = getMCPRequestContext(req, undefined, { cleanupOnResponse: false });
+    // Another agent's server is still retrying in the same request: it is not this agent's.
+    noteMCPLoadFailure(context, 'calendar', { error: new Error('connect ECONNREFUSED') });
+    // The rejected credential ends the load here, before `endMCPLoad`.
     noteMCPLoadFailure(context, 'warehouse', { error: rejected });
-    endMCPLoad(context, 'agent_a', [{ server: 'warehouse', listed: false }]);
-    expect(asMCPLoadError(req, rejected)).toMatchObject({
+    expect(asMCPLoadError(req, rejected, 'agent_a')).toMatchObject({
       code: 'mcp_reauth_required',
       status: 400,
       outcomes: [{ server: 'warehouse', agentId: 'agent_a', status: 'mcp_reauth_required' }],
     });
+    expect(getMCPLoad(req)).toEqual([
+      { server: 'warehouse', agentId: 'agent_a', status: 'mcp_reauth_required' },
+    ]);
 
     const lax: MCPLoadRequest = { user: { id: 'owner' }, apiKeyId: 'key-1' };
     await resolveMCPStrict(lax, null, none);
@@ -274,6 +291,24 @@ describe('the servers a run went without, on the wire', () => {
     expect(buildNonStreamingResponse(chat, 'hi', '', new Map(), usage)).not.toHaveProperty('mcp');
   });
 
+  it('repeats them on the last chunk only when a subagent added one during the run', () => {
+    const last = (named: typeof skipped | undefined, mcp: typeof skipped | undefined) => {
+      const frames: string[] = [];
+      sendFinalChunk({
+        writer: { write: (frame) => frames.push(frame) > 0 },
+        context: { ...chat, mcp },
+        tracker: createOpenAIStreamTracker(named),
+      });
+      return JSON.parse(frames[0].slice('data: '.length));
+    };
+    const grown = [...skipped, { ...skipped[0], agentId: 'agent_child' }];
+
+    expect(last(undefined, skipped)).toMatchObject({ mcp: skipped });
+    expect(last(skipped, grown)).toMatchObject({ mcp: grown });
+    expect(last(skipped, [...skipped])).not.toHaveProperty('mcp');
+    expect(last(undefined, undefined)).not.toHaveProperty('mcp');
+  });
+
   it('puts them on a Response', () => {
     const context = { ...createResponseContext({ model: 'agent_a', input: 'hi' }), mcp: skipped };
     expect(buildResponse(context, createResponseTracker(), 'completed')).toMatchObject({
@@ -312,5 +347,91 @@ describe('the servers a run went without, on the wire', () => {
     expect(res.json).toHaveBeenLastCalledWith(
       expect.not.objectContaining({ mcp: expect.anything() }),
     );
+  });
+});
+
+describe('servers whose sign-in was refused', () => {
+  const refused = (req: MCPLoadRequest, servers: string[]): MCPLoadRequest => {
+    const context = getMCPRequestContext(req, undefined, { cleanupOnResponse: false });
+    noteMCPLoadFailure(context, 'sales', { reason: 'sign_in_refused' });
+    noteMCPLoadFailure(context, 'mail', { error: new IssuerError('mail') });
+    noteMCPLoadFailure(context, 'warehouse', { reason: 'oauth_required' });
+    endMCPLoad(
+      context,
+      'agent_a',
+      servers.map((server) => ({ server, listed: false })),
+    );
+    return req;
+  };
+
+  it('are a note on the reply of a run that goes on without them, each named once', () => {
+    const req = refused({ user: { id: 'owner' } }, ['sales', 'mail', 'warehouse']);
+    endMCPLoad(getMCPRequestContext(req), 'agent_b', [{ server: 'sales', listed: false }]);
+
+    expect(checkMCPLoad(req)).toContainEqual({
+      server: 'sales',
+      agentId: 'agent_a',
+      status: 'mcp_reauth_required',
+      signInRefused: true,
+      skipped: true,
+    });
+    expect(getMCPNote(req)).toEqual({ mcpRefused: ['sales', 'mail'] });
+  });
+
+  it('leave no note when a server only needs a sign-in, or none is missing', () => {
+    const waiting = refused({ user: { id: 'owner' } }, ['warehouse']);
+    checkMCPLoad(waiting);
+
+    expect(getMCPNote(waiting)).toBeUndefined();
+    expect(getMCPNote({})).toBeUndefined();
+  });
+
+  const policy: GenerationErrorConfig = {
+    filters: {
+      messages: {
+        pii: { starterPatterns: [], customPatterns: [{ id: 'a', label: 'a', regex: 'PRIVATE' }] },
+      },
+    },
+  };
+
+  it.each<[string, GenerationErrorConfig]>([
+    ['', {}],
+    [' under a content policy', policy],
+  ])('are named in the error of a run that cannot start%s', (_when, config) => {
+    const req = refused({ user: { id: 'owner' } }, ['sales', 'warehouse']);
+    const missing = Object.assign(new Error('MCP tools unavailable'), {
+      code: AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE,
+    });
+    const text = getUserFacingGenerationError(asMCPLoadError(req, missing), config, 'fallback');
+    const [sentence, payload] = text.split('\n');
+
+    expect(sentence).toContain('its sign-in provider could not be confirmed');
+    expect(JSON.parse(payload)).toEqual({
+      type: ErrorTypes.MCP_SIGN_IN_REFUSED,
+      servers: ['sales'],
+    });
+  });
+
+  it('are named in the answer of a chat that could not start, which keeps its status and code', () => {
+    const req = refused({ user: { id: 'owner' } }, ['sales', 'warehouse']);
+    const missing = Object.assign(new Error('MCP tools unavailable'), {
+      code: AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE,
+    });
+    const answer = {
+      status: 503,
+      code: AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE,
+      error: 'MCP tools unavailable',
+    };
+
+    expect(getInitializationFailure(asMCPLoadError(req, missing))).toEqual({
+      ...answer,
+      type: ErrorTypes.MCP_SIGN_IN_REFUSED,
+      servers: ['sales'],
+    });
+    const waiting = refused({ user: { id: 'owner' } }, ['warehouse']);
+    expect(getInitializationFailure(asMCPLoadError(waiting, missing))).toEqual({
+      ...answer,
+      type: ErrorTypes.HOST_ERROR,
+    });
   });
 });

@@ -1,17 +1,28 @@
 import { Constants } from '@librechat/agents';
-import { FileSources, FileContext, EToolResources } from 'librechat-data-provider';
-import type { FileProvisionCommit, FileStorageClaim } from '@librechat/data-schemas';
+import { ErrorTypes, FileSources, FileContext, EToolResources } from 'librechat-data-provider';
+import type {
+  FileProvisionClaim,
+  FileProvisionCommit,
+  FileStorageClaim,
+} from '@librechat/data-schemas';
 import type { SubagentExecutionContext } from '@librechat/agents';
 import type { CodeEnvRef, TFile } from 'librechat-data-provider';
 import type { ProvisionCallbackDeps, ProvisionToolContext } from './callback';
 import type { ProvisionState } from '~/agents/resources';
 import type { CodeFileAgent } from '../code/queued';
 import type { ServerRequest } from '~/types';
-import { createProvisionFilesCallback, createGeneratedFileQueue } from './callback';
+import {
+  createProvisionFilesCallback,
+  createGeneratedFileQueue,
+  FilesUnavailableError,
+  getProvisionedCodeFileNotice,
+} from './callback';
 import { createFileProvisionRecovery, withFileProvisioning } from '../operations';
 import { mergeCodeFilesIntoContext } from '~/agents/codeFilesSession';
+import { getProjectFileOwner, markProjectFile } from '../rag/owner';
 import { prepareQueuedCodeFileContext } from '../code/queued';
 import { createSubagentCodeRouting } from '~/code/targets';
+import { createCodeApiUploadRegistry } from '~/utils';
 
 jest.mock('@librechat/data-schemas', () => ({
   logger: { error: jest.fn(), warn: jest.fn(), debug: jest.fn(), info: jest.fn() },
@@ -42,6 +53,17 @@ function makeFile(overrides: Partial<TFile> = {}): TFile {
     context: FileContext.message_attachment,
     ...overrides,
   } as TFile;
+}
+
+async function getUnavailable(provisioning: Promise<unknown>): Promise<FilesUnavailableError> {
+  const error = await provisioning.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  if (!(error instanceof FilesUnavailableError)) {
+    throw new Error('Expected the files to be unavailable', { cause: error });
+  }
+  return error;
 }
 
 function state(
@@ -119,7 +141,7 @@ function buildHarness({
   );
   const fileStorage = {
     recovery: createFileProvisionRecovery(),
-    acquireFileProvision: jest.fn(async (_claim: FileStorageClaim) => true),
+    acquireFileProvision: jest.fn(async (_claim: FileProvisionClaim) => true),
     releaseFileProvision: jest.fn(async (_claim: FileStorageClaim) => true),
     commitFileProvision: jest.fn(
       async ({ claim, code, entityId, embedded }: FileProvisionCommit) => {
@@ -319,14 +341,12 @@ describe('createProvisionFilesCallback', () => {
       finishWrite();
       await pending;
       expect(harness.fileStorage.releaseFileProvision).toHaveBeenCalledTimes(1);
+      const [{ search, ...claim }] = harness.fileStorage.acquireFileProvision.mock.calls[0];
+      expect(search).toEqual(destination === 'code' ? undefined : { namespace: 'user-1' });
       expect(harness.fileStorage.commitFileProvision).toHaveBeenCalledWith(
-        expect.objectContaining({
-          claim: harness.fileStorage.acquireFileProvision.mock.calls[0][0],
-        }),
+        expect.objectContaining({ claim }),
       );
-      expect(harness.fileStorage.releaseFileProvision.mock.calls[0]).toEqual(
-        harness.fileStorage.acquireFileProvision.mock.calls[0],
-      );
+      expect(harness.fileStorage.releaseFileProvision.mock.calls[0]).toEqual([claim]);
       expect(harness.fileStorage.acquireFileProvision).toHaveBeenCalledWith(
         expect.objectContaining({
           file_id: harness.file.file_id,
@@ -375,7 +395,8 @@ describe('createProvisionFilesCallback', () => {
       await expect(harness.provisionFiles(toolNames, 'agent-a')).rejects.toThrow(
         'Failed to provision',
       );
-      const originalClaim = harness.fileStorage.acquireFileProvision.mock.calls[0][0];
+      const [{ search: _search, ...originalClaim }] =
+        harness.fileStorage.acquireFileProvision.mock.calls[0];
       const next = createProvisionFilesCallback({
         req,
         fileStorage: harness.fileStorage,
@@ -1201,7 +1222,7 @@ describe('createProvisionFilesCallback', () => {
     expect(harness.updateCodeEnvRef).toHaveBeenCalledTimes(1);
   });
 
-  it('aborts the turn when the reference cannot be persisted', async () => {
+  it('refuses the code call when the reference cannot be persisted', async () => {
     const harness = buildHarness({
       contexts: [['agent-a', { provisionState: state([makeFile()], []) }]],
     });
@@ -1297,7 +1318,11 @@ describe('createProvisionFilesCallback', () => {
       codeImpl: jest.fn().mockRejectedValue(rateLimit),
     });
 
-    await expect(provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toBe(rateLimit);
+    await expect(provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toMatchObject({
+      code: 'CODE_API_RATE_LIMITED',
+      status: 429,
+      cause: rateLimit,
+    });
   });
 
   it('retains every failure when lazy code provisioning has mixed causes', async () => {
@@ -1477,6 +1502,33 @@ describe('createProvisionFilesCallback', () => {
     expect(agentToolContexts.get('agent-a')?.provisionState?.vectorDBFiles).toEqual([]);
   });
 
+  it.each([
+    ['the person who added it', 'user-2', 'user-2'],
+    ['nobody else when the caller added it', 'user-1', undefined],
+  ])('embeds a project file for %s', async (_label, adder, entity_id) => {
+    const file = markProjectFile(makeFile({ user: adder }));
+    const { provisionFiles, provisionToVectorDB, agentToolContexts, addEmbeddedEntity } =
+      buildHarness({ contexts: [['agent-a', { provisionState: state([], [file]) }]] });
+
+    await provisionFiles(['file_search'], 'agent-a');
+
+    expect(provisionToVectorDB).toHaveBeenCalledWith(expect.objectContaining({ entity_id }));
+    expect(addEmbeddedEntity).toHaveBeenCalledWith({ file_id: file.file_id, entityId: adder });
+    const search = agentToolContexts.get('agent-a')?.tool_resources?.[EToolResources.file_search];
+    expect(search).not.toHaveProperty('file_ids');
+    expect(search?.files?.map(getProjectFileOwner)).toEqual([adder]);
+  });
+
+  it('embeds a file of somebody else for the caller when no project brought it in', async () => {
+    const { provisionFiles, provisionToVectorDB } = buildHarness({
+      contexts: [['agent-a', { provisionState: state([], [makeFile({ user: 'user-2' })]) }]],
+    });
+    await provisionFiles(['file_search'], 'agent-a');
+    expect(provisionToVectorDB).toHaveBeenCalledWith(
+      expect.objectContaining({ entity_id: undefined }),
+    );
+  });
+
   it('treats a declined embedding as a failure rather than a result', async () => {
     /* The service resolves with embedded false when the vector store declines the file.
      * That means the vectors are absent just as a throw does, so the file has to stay
@@ -1493,7 +1545,7 @@ describe('createProvisionFilesCallback', () => {
     expect(agentToolContexts.get('agent-a')?.provisionState?.vectorDBFiles).toHaveLength(1);
   });
 
-  it('aborts the turn when search provisioning fails', async () => {
+  it('refuses the search when search provisioning fails', async () => {
     const vectorImpl = jest.fn(async () => {
       throw new Error('rag unreachable');
     });
@@ -1506,6 +1558,84 @@ describe('createProvisionFilesCallback', () => {
       /aborting tool execution rather than searching without them/,
     );
     expect(agentToolContexts.get('agent-a')?.provisionState?.vectorDBFiles).toHaveLength(1);
+  });
+
+  it('tells each tool only about the files it would have read', async () => {
+    const { provisionFiles } = buildHarness({
+      contexts: [
+        [
+          'agent-a',
+          {
+            provisionState: state(
+              [
+                makeFile({ file_id: 'refused', filename: 'refused.csv' }),
+                makeFile({ file_id: 'limited', filename: 'limited.csv' }),
+              ],
+              [makeFile({ file_id: 'searched', filename: 'searched.pdf' })],
+            ),
+          },
+        ],
+      ],
+      codeImpl: jest.fn(async ({ file }: { file: TFile }) => {
+        if (file.file_id === 'refused') {
+          throw new Error('connect ECONNREFUSED 10.0.0.7:8000');
+        }
+        throw Object.assign(new Error('rate limited'), {
+          code: 'CODE_API_RATE_LIMITED',
+          status: 429,
+        });
+      }),
+      vectorImpl: jest.fn().mockRejectedValue(new Error('rag unreachable at 10.0.0.8')),
+    });
+
+    const error = await getUnavailable(
+      provisionFiles([Constants.EXECUTE_CODE, 'file_search'], 'agent-a'),
+    );
+
+    expect(error.noteFor(Constants.EXECUTE_CODE)).toBe(
+      'This tool was not run. These files could not be handed to the code environment and are not available there: "refused.csv". The code environment has reached its rate limit for uploads, so these files are not available there yet: "limited.csv". Try again later.',
+    );
+    expect(error.noteFor('file_search')).toBe(
+      'This tool was not run. These files could not be prepared for file search and cannot be searched: "searched.pdf".',
+    );
+    expect(error.noteFor('web_search')).toBeUndefined();
+    expect(error.files).toEqual([]);
+  });
+
+  it('keeps uploaded files for the code call when only the search failed', async () => {
+    const context: ProvisionToolContext = {
+      provisionState: state([makeFile()], [makeFile({ file_id: 'searched' })]),
+    };
+    const { provisionFiles } = buildHarness({
+      contexts: [['agent-a', context]],
+      vectorImpl: jest.fn().mockRejectedValue(new Error('rag unreachable')),
+    });
+
+    const error = await getUnavailable(
+      provisionFiles([Constants.EXECUTE_CODE, 'file_search'], 'agent-a'),
+    );
+
+    expect(error.noteFor(Constants.EXECUTE_CODE)).toBeUndefined();
+    expect(error.files.map((file) => file.id)).toEqual(['remote-1']);
+    expect(context.pendingProvisionedCodeFiles).toBeUndefined();
+  });
+
+  it('leaves uploaded files for a later call when the only code call cannot run', async () => {
+    const { provisionFiles } = buildHarness({
+      contexts: [
+        ['agent-a', { provisionState: state([makeFile()], [makeFile({ file_id: 'searched' })]) }],
+      ],
+      vectorImpl: jest.fn().mockRejectedValue(new Error('rag unreachable')),
+    });
+
+    const error = await getUnavailable(
+      provisionFiles([Constants.BASH_PROGRAMMATIC_TOOL_CALLING], 'agent-a'),
+    );
+    expect(error.noteFor(Constants.BASH_PROGRAMMATIC_TOOL_CALLING)).toContain('file search');
+    expect(error.files).toEqual([]);
+
+    const files = await provisionFiles([Constants.EXECUTE_CODE], 'agent-a');
+    expect(files.map((file) => file.id)).toEqual(['remote-1']);
   });
 
   it('ignores tool batches that need neither code nor search', async () => {
@@ -1709,7 +1839,10 @@ describe('createProvisionFilesCallback batched code uploads', () => {
     const { logger } = jest.requireMock('@librechat/data-schemas');
     logger.error.mockClear();
 
-    await expect(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toBe(rateLimit);
+    await expect(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toMatchObject({
+      code: 'CODE_API_RATE_LIMITED',
+      cause: rateLimit,
+    });
 
     expect(logger.error).toHaveBeenCalledTimes(1);
     expect(provisionState.codeEnvFiles).toHaveLength(30);
@@ -1732,7 +1865,9 @@ describe('createProvisionFilesCallback batched code uploads', () => {
       },
     );
 
-    await expect(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toBe(errors[1]);
+    const error = await getUnavailable(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a'));
+    expect(error.code).toBe('CODE_API_RATE_LIMITED');
+    expect(error.noteFor(Constants.EXECUTE_CODE)).toContain('Try again in 219 seconds.');
   });
 
   it('names the rate limit when other files failed for another reason', async () => {
@@ -1754,6 +1889,7 @@ describe('createProvisionFilesCallback batched code uploads', () => {
     await expect(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toMatchObject({
       message:
         'Failed to provision 3 file(s) to the code environment; aborting tool execution rather than running without them. The Code API rate limit turned away 2 of them (retry in 262s)',
+      code: ErrorTypes.CODE_FILES_REFUSED,
       errors: expect.arrayContaining([unknown, rateLimit]),
     });
   });
@@ -1909,6 +2045,19 @@ describe('files a tool generates during the run', () => {
     expect(h.provisionToCodeEnv).toHaveBeenCalledTimes(1);
   });
 
+  it('still prepares the files of a search beside a code call missing an image', async () => {
+    const h = harness([['agent-a', { provisionState: state([], [makeFile()]) }]]);
+    h.queue(Promise.resolve(null), { executingAgentId: 'agent-a' });
+
+    const error = await getUnavailable(
+      h.provisionFiles([Constants.EXECUTE_CODE, 'file_search'], 'agent-a'),
+    );
+
+    expect(error.noteFor(Constants.EXECUTE_CODE)).toContain('1 generated file(s)');
+    expect(error.noteFor('file_search')).toBeUndefined();
+    expect(h.provisionToVectorDB).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the image with the agent that generated it', async () => {
     const h = harness([
       ['agent-a', {}],
@@ -1969,5 +2118,181 @@ describe('files a tool generates during the run', () => {
 
     expect(execution.generatedFiles).toHaveLength(1);
     expect(source.generatedFiles).toBeUndefined();
+  });
+});
+
+describe('oversized Code API file rejections (HTTP 413)', () => {
+  const payloadTooLargeError = () =>
+    Object.assign(
+      new Error(
+        'Error uploading code environment file: Request failed with status code 413 The server responded with status 413: Request failed with status code 413',
+      ),
+      { isAxiosError: true, response: { status: 413 } },
+    );
+
+  it('skips a 413-rejected file instead of aborting the tool call and keeps other files provisioned', async () => {
+    const oversized = makeFile({
+      file_id: 'big-pdf',
+      filename: 'scan.pdf',
+      type: 'application/pdf',
+      bytes: 60 * 1024 * 1024,
+    });
+    const small = makeFile({
+      file_id: 'small-csv',
+      filename: 'notes.csv',
+      type: 'text/csv',
+      bytes: 1024,
+    });
+    const provisionState = state([oversized, small], []);
+    const registry = createCodeApiUploadRegistry();
+    const requestWithUser = {
+      user: { id: 'user-1' },
+    } as unknown as ServerRequest;
+    const h = buildHarness({
+      contexts: [['agent-a', { provisionState }]],
+      codeImpl: jest.fn(async ({ file, sandboxFilename, onUploadStart }) => {
+        onUploadStart?.();
+        if (file.file_id === 'big-pdf') {
+          onUploadStart?.('rejected');
+          throw payloadTooLargeError();
+        }
+        return {
+          referenceSet: {
+            codeEnvRefs: {
+              default: {
+                kind: 'user',
+                id: 'u1',
+                storage_session_id: 'sess-1',
+                file_id: `remote-${file.file_id}`,
+              },
+            },
+          },
+          refUpdate: {
+            file_id: file.file_id,
+            routeKey: 'default',
+            ref: {
+              kind: 'user',
+              id: 'u1',
+              storage_session_id: 'sess-1',
+              file_id: `remote-${file.file_id}`,
+            },
+          },
+          sandboxFilename: sandboxFilename ?? file.filename,
+        };
+      }),
+    });
+    const provisionFiles = createProvisionFilesCallback({
+      req: requestWithUser,
+      fileStorage: h.fileStorage,
+      uploadRegistry: registry,
+      agentToolContexts: h.agentToolContexts,
+      provisionToCodeEnv: h.provisionToCodeEnv as never,
+      provisionToVectorDB: h.provisionToVectorDB as never,
+      updateFile: h.updateFile,
+      updateCodeEnvRef: h.updateCodeEnvRef,
+      addEmbeddedEntity: h.addEmbeddedEntity,
+    });
+
+    const provisioned = await provisionFiles([Constants.EXECUTE_CODE], 'agent-a');
+
+    expect(provisioned).toEqual([
+      expect.objectContaining({ id: 'remote-small-csv', name: 'notes.csv' }),
+    ]);
+    expect(getProvisionedCodeFileNotice(provisioned)).toContain('"scan.pdf" (60 MB)');
+    expect(getProvisionedCodeFileNotice(provisioned)).toContain('upload size limit');
+    expect(provisionState.codeEnvFiles).toEqual([]);
+    expect(provisionState.tooLargeCodeFiles?.map((f) => f.file_id)).toEqual(['big-pdf']);
+
+    const second = await provisionFiles([Constants.EXECUTE_CODE], 'agent-a');
+    expect(second).toEqual([]);
+    expect(getProvisionedCodeFileNotice(second)).toBeUndefined();
+    expect(h.provisionToCodeEnv).toHaveBeenCalledTimes(2);
+  });
+
+  it('still aborts on transient errors alongside a 413 and delivers the oversized notice on retry', async () => {
+    const oversized = makeFile({
+      file_id: 'big-pdf',
+      filename: 'scan.pdf',
+      bytes: 30 * 1024 * 1024,
+    });
+    const flaky = makeFile({
+      file_id: 'flaky-csv',
+      filename: 'flaky.csv',
+      bytes: 1024,
+    });
+    const provisionState = state([oversized, flaky], []);
+    let failFlaky = true;
+    const h = buildHarness({
+      contexts: [['agent-a', { provisionState }]],
+      codeImpl: jest.fn(async ({ file, sandboxFilename, onUploadStart }) => {
+        onUploadStart?.();
+        if (file.file_id === 'big-pdf') {
+          onUploadStart?.('rejected');
+          throw payloadTooLargeError();
+        }
+        if (failFlaky) {
+          onUploadStart?.('rejected');
+          throw Object.assign(new Error('temporary outage'), { response: { status: 503 } });
+        }
+        return {
+          referenceSet: {
+            codeEnvRefs: {
+              default: {
+                kind: 'user',
+                id: 'u1',
+                storage_session_id: 'sess-1',
+                file_id: 'remote-flaky',
+              },
+            },
+          },
+          refUpdate: {
+            file_id: file.file_id,
+            routeKey: 'default',
+            ref: {
+              kind: 'user',
+              id: 'u1',
+              storage_session_id: 'sess-1',
+              file_id: 'remote-flaky',
+            },
+          },
+          sandboxFilename: sandboxFilename ?? file.filename,
+        };
+      }),
+    });
+
+    await expect(h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a')).rejects.toThrow(
+      'Failed to provision 1 file(s)',
+    );
+    expect(provisionState.codeEnvFiles.map((f) => f.file_id)).toEqual(['flaky-csv']);
+
+    failFlaky = false;
+    const recovered = await h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a');
+    expect(recovered).toEqual([expect.objectContaining({ id: 'remote-flaky', name: 'flaky.csv' })]);
+    expect(getProvisionedCodeFileNotice(recovered)).toContain('"scan.pdf" (30 MB)');
+  });
+
+  it('clears stale oversized entries once a re-queued file provisions successfully', async () => {
+    const file = makeFile({
+      file_id: 'resized-pdf',
+      filename: 'report.pdf',
+      bytes: 2 * 1024 * 1024,
+    });
+    const provisionState = {
+      ...state([file], []),
+      tooLargeCodeFiles: [file],
+    };
+    const ctx: ProvisionToolContext = {
+      provisionState,
+      pendingOversizedCodeFiles: [file],
+    };
+    const h = buildHarness({
+      contexts: [['agent-a', ctx]],
+    });
+
+    const provisioned = await h.provisionFiles([Constants.EXECUTE_CODE], 'agent-a');
+    expect(provisioned).toHaveLength(1);
+    expect(provisionState.tooLargeCodeFiles).toBeUndefined();
+    expect(ctx.pendingOversizedCodeFiles).toBeUndefined();
+    expect(getProvisionedCodeFileNotice(provisioned)).toBeUndefined();
   });
 });

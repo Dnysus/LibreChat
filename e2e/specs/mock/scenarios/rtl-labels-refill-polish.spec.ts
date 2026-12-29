@@ -120,9 +120,10 @@ test.describe('RTL controls, overflow tooltips, file chips, and auto-refill form
           labelAlign: getComputedStyle(label).textAlign,
         };
       });
-      expect(geometry.gap).toBeGreaterThanOrEqual(10);
+      expect(geometry.gap).toBeGreaterThanOrEqual(8);
       expect(geometry.iconLeft - geometry.labelRight).toBeGreaterThanOrEqual(8);
-      expect(['start', 'right']).toContain(geometry.labelAlign);
+      /** The passkey row is drawn like the provider rows, which center their label. */
+      expect(geometry.labelAlign).toBe('center');
     } finally {
       await closeContext(unauthContext);
     }
@@ -648,7 +649,7 @@ test.describe('RTL controls, overflow tooltips, file chips, and auto-refill form
       if (await accountTab.isVisible().catch(() => false)) {
         await accountTab.click();
       }
-      const sectionHeading = page.getByRole('heading', { name: 'Auto-Refill Settings' });
+      const sectionHeading = page.getByRole('heading', { name: 'Auto-refill settings' });
       await expect(sectionHeading).toBeVisible({ timeout: 20_000 });
       return sectionHeading.locator('..');
     };

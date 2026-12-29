@@ -4,8 +4,9 @@ import type {
   TConversation,
   EventSubmission,
   CodeApprovalMode,
+  ArtifactVersionEvent,
 } from 'librechat-data-provider';
-import type { AnnounceOptions, ConvoTitleState } from '../../core';
+import type { AnnounceOptions, ConvoTitleState, ReturnedDraft } from '../../core';
 import type { ChatContract } from '../chat/contract';
 import type { TurnLogger } from '../chat/host';
 
@@ -75,6 +76,13 @@ export type DraftServices = {
   ) => void;
   /** Stores (or clears, when empty) the composer text for a draft id. */
   save: (draft: { id: string; value?: string }) => void;
+  /** Persists a refused turn's draft under the chat's draft key so it survives reload. */
+  returnDraft?: (
+    conversationId: string,
+    runIndex: number,
+    draft: ReturnedDraft,
+    options?: { isTemporary?: boolean },
+  ) => void;
   /** The draft id a pane uses for a conversation, the pane's new-chat id when it has none. */
   getId: (runIndex: number, conversationId?: string | null) => string;
   /**
@@ -132,8 +140,20 @@ export type TemplateServices = {
 
 /** The app's file, memory and preview caches a streamed turn keeps in step. */
 export type FileServices = {
-  /** Records an attachment a tool produced (a file, a memory update, a preview). */
-  onAttachment: (attachment: TAttachment) => void;
+  /**
+   * Records an attachment a tool produced (a file, a memory update, a preview). `replayed` marks
+   * one that a resumed stream sends again: the reader may have changed what it made since.
+   */
+  onAttachment: (attachment: TAttachment, replayed?: boolean) => void;
+};
+
+/** The host's place to show artifacts of the library, if it has one. */
+export type ArtifactServices = {
+  /**
+   * A run has saved a version and waits to learn how it displays. A host that does not display it
+   * answers so at once with `reportArtifact`, or the run waits in vain until its time is over.
+   */
+  onVersion: (event: ArtifactVersionEvent) => void;
 };
 
 /** The pane a set of event services writes for. */
@@ -154,5 +174,6 @@ export type EventServices = {
   focus: FocusServices;
   templates: TemplateServices;
   files: FileServices;
+  artifacts?: ArtifactServices;
   logger: TurnLogger;
 };

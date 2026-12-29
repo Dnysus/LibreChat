@@ -3,16 +3,23 @@ import { RetentionMode } from 'librechat-data-provider';
 import type {
   PlaygroundAuthor,
   PlaygroundChange,
+  PluginNote,
   PlaygroundFailure,
   PlaygroundResult,
   PlaygroundState,
 } from 'librechat-data-provider';
 import type { Model } from 'mongoose';
 import type { AppConfig, IConversation, IMessage } from '~/types';
+import { createChatExpirationDate, createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { playgroundHistory, PlaygroundHistoryBusy } from './playgroundHistory';
-import { createChatExpirationDate } from '~/utils/tempChatRetention';
 import { activeExpirationFilter } from '~/utils/retention';
 import { FixedScheduleConflict } from './fixedSchedule';
+
+/** Makes the chat temporary by the proposed deadline and resolves the one that took effect. */
+/** A change with what plugins told the model along with its text. */
+export type NotedChange = PlaygroundChange & { pluginContext?: PluginNote[] };
+
+export type ForcedRetention = (proposed: Date) => Promise<Date | undefined>;
 
 class Refusal extends Error {
   constructor(readonly code?: PlaygroundFailure) {
@@ -23,11 +30,11 @@ class Refusal extends Error {
 export async function writePlayground(
   mongoose: typeof import('mongoose'),
   scope: { user: string; conversationId: string },
-  change: PlaygroundChange,
+  change: NotedChange,
   tokenCount: number,
   state: () => Promise<PlaygroundState | null>,
   fence: () => Promise<void>,
-  retain?: () => Promise<Date | undefined>,
+  retain?: ForcedRetention,
   author?: PlaygroundAuthor,
   config?: AppConfig['interfaceConfig'],
   guardFixedSchedule = false,
@@ -37,11 +44,7 @@ export async function writePlayground(
   const target = change.parentMessageId;
   const [conversation, existing] = await Promise.all([
     Conversation.findOne({ ...scope, ...activeExpirationFilter<IConversation>() })
-      .select(
-        retain
-          ? 'expiredAt isTemporary endpoint +playgroundReceipt'
-          : 'expiredAt isTemporary endpoint',
-      )
+      .select('expiredAt isTemporary endpoint +retentionDeadline')
       .lean(),
     Message.findOne({ ...scope, messageId: target, ...activeExpirationFilter<IMessage>() })
       .select('expiredAt endpoint')
@@ -61,11 +64,11 @@ export async function writePlayground(
   };
   await fence();
   try {
-    let forced: Date | undefined;
-    if (retain && conversation.playgroundReceipt?.requestId !== change.requestId) {
-      await guard();
-      forced = await retain();
-    }
+    const forced = retain
+      ? (conversation.expiredAt ??
+        conversation.retentionDeadline ??
+        createTempChatExpirationDate(config))
+      : undefined;
     if (forced) deadlines.push(forced);
     if (config?.retentionMode === RetentionMode.ALL) {
       deadlines.push(createChatExpirationDate(config, conversation.isTemporary === true));
@@ -80,6 +83,7 @@ export async function writePlayground(
         rowId: new mongoose.Types.ObjectId(),
         target,
         text: change.text,
+        ...(change.pluginContext && { pluginContext: change.pluginContext }),
         role: change.role,
         tokenCount,
         endpoint: conversation.endpoint ?? existing.endpoint ?? undefined,
@@ -90,6 +94,14 @@ export async function writePlayground(
           : null,
       },
       guard,
+      /* The staged row already carries this deadline. A different one means another writer
+       * stamped the chat first, and the retry picks that up. */
+      retain &&
+        forced &&
+        (async () => {
+          if ((await retain(forced))?.getTime() !== forced.getTime())
+            throw new PlaygroundHistoryBusy();
+        }),
     );
   } catch (error) {
     if (error instanceof Refusal) return error.code ? { code: error.code } : null;

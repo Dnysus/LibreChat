@@ -5,11 +5,13 @@ import {
   paramDefinitionSchema,
   agentsEndpointSchema,
   azureEndpointSchema,
+  baseEndpointSchema,
   endpointSchema,
   RetentionMode,
   isAllDataRetention,
   isForcedTemporaryRetention,
   configSchema,
+  BASE_ONLY_CONFIG_SECTIONS,
   balanceSchema,
   interfaceSchema,
   fileStorageSchema,
@@ -43,6 +45,18 @@ import {
 } from '../src/schemas';
 import { specsConfigSchema, tModelSpecSchema, materializeModelSpecEndpoints } from '../src/models';
 import { FileSources } from '../src/types/files';
+
+it('lets operators tune the marketplace recount budgets independently', () => {
+  const { marketplace } = configSchema.parse({
+    version: '1.3.1',
+    marketplace: {
+      moderation: { reportRecountAttempts: 2 },
+      installRepair: { recountAttempts: 7 },
+    },
+  });
+  expect(marketplace?.moderation.reportRecountAttempts).toBe(2);
+  expect(marketplace?.installRepair.recountAttempts).toBe(7);
+});
 
 describe('paramDefinitionSchema', () => {
   it('accepts a minimal definition with only key', () => {
@@ -594,6 +608,15 @@ describe('endpointSchema addParams validation', () => {
 });
 
 describe('agentsEndpointSchema', () => {
+  it('limits the secrets of an agent, also where only one limit is set', () => {
+    expect(agentsEndpointSchema.parse({}).secrets).toBeUndefined();
+    expect(agentsEndpointSchema.parse({ secrets: { maxPerAgent: 3 } }).secrets).toEqual({
+      maxPerAgent: 3,
+      maxNoteLength: 300,
+    });
+    expect(agentsEndpointSchema.safeParse({ secrets: { maxPerAgent: 21 } }).success).toBe(false);
+  });
+
   it('parses the stable prompt context setting, off by default', () => {
     expect(agentsEndpointSchema.parse({ promptCache: {} }).promptCache?.stableContext).toBe(false);
     expect(
@@ -615,6 +638,25 @@ describe('agentsEndpointSchema', () => {
     ).toBe(60_000);
     expect(agentsEndpointSchema.safeParse({ codeApiMaxRetryWaitMs: -1 }).success).toBe(false);
     expect(agentsEndpointSchema.safeParse({ codeApiMaxRetryWaitMs: 300_001 }).success).toBe(false);
+    expect(agentsEndpointSchema.parse({}).codeApiTooLargeCacheTtlMs).toBe(900_000);
+    expect(
+      agentsEndpointSchema.parse({ codeApiTooLargeCacheTtlMs: 0 }).codeApiTooLargeCacheTtlMs,
+    ).toBe(0);
+    expect(agentsEndpointSchema.safeParse({ codeApiTooLargeCacheTtlMs: -1 }).success).toBe(false);
+    expect(agentsEndpointSchema.safeParse({ codeApiTooLargeCacheTtlMs: 86_400_001 }).success).toBe(
+      false,
+    );
+    expect(agentsEndpointSchema.parse({}).codeApiTooLargeCacheMaxEntries).toBe(1_024);
+    expect(
+      agentsEndpointSchema.parse({ codeApiTooLargeCacheMaxEntries: 2_048 })
+        .codeApiTooLargeCacheMaxEntries,
+    ).toBe(2_048);
+    expect(agentsEndpointSchema.safeParse({ codeApiTooLargeCacheMaxEntries: 0 }).success).toBe(
+      false,
+    );
+    expect(
+      agentsEndpointSchema.safeParse({ codeApiTooLargeCacheMaxEntries: 100_001 }).success,
+    ).toBe(false);
   });
 
   describe('avatarRefresh', () => {
@@ -722,6 +764,23 @@ describe('agentsEndpointSchema', () => {
       statefulCodeSessions: { allowedEnvironments: ['user'], principalWorkers },
     });
     expect(result.statefulCodeSessions?.principalWorkers).toEqual(principalWorkers);
+  });
+
+  it.each([
+    [{}, true],
+    [{ enabled: false }, false],
+  ])('reads browser setup %j as on unless it is switched off', (browserSetup, enabled) => {
+    const result = agentsEndpointSchema.parse({
+      statefulCodeSessions: { allowedEnvironments: ['user'], principalWorkers: { browserSetup } },
+    });
+    const parsed = result.statefulCodeSessions?.principalWorkers?.browserSetup;
+    expect(parsed).toMatchObject({
+      enabled,
+      maxPending: 128,
+      readyWaitMs: 1000,
+      readyCacheMs: 300000,
+    });
+    expect(parsed).not.toHaveProperty('instance');
   });
 
   it.each([-1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1])(
@@ -1238,6 +1297,62 @@ describe('agentsEndpointSchema', () => {
   });
 });
 
+describe('side call model parameters', () => {
+  const fields = [
+    'titleModelParameters',
+    'activityModelParameters',
+    'activityPhaseModelParameters',
+    'reasoningLabelModelParameters',
+  ] as const;
+  const accepted = {
+    temperature: 0.2,
+    top_p: 0.5,
+    topP: 0.5,
+    topK: 5,
+    frequency_penalty: 0,
+    presence_penalty: 0,
+    stop: ['X'],
+    max_tokens: 100,
+    maxTokens: 100,
+    maxOutputTokens: 100,
+    reasoning_effort: 'none',
+    verbosity: 'low',
+    useResponsesApi: false,
+    effort: 'low',
+    thinking: false,
+    thinkingBudget: 1024,
+    thinkingLevel: 'low',
+  };
+  const azure = { groups: [{ group: 'g', apiKey: 'k', models: { 'gpt-4': true } }] };
+
+  it.each(fields)('accepts every listed setting in %s, on Azure and under `all` too', (field) => {
+    const block = { [field]: accepted };
+    expect(baseEndpointSchema.parse(block)[field]).toEqual(accepted);
+    expect(azureEndpointSchema.parse({ ...azure, ...block })[field]).toEqual(accepted);
+    const config = configSchema.parse({ version: '1.0.0', endpoints: { all: block } });
+    expect(config.endpoints?.all?.[field]).toEqual(accepted);
+  });
+
+  it.each([
+    ['model', 'gpt-4o'],
+    ['region', 'us-east-1'],
+    ['baseURL', 'https://example.com'],
+    ['apiKey', 'key'],
+    ['headers', {}],
+    ['additionalModelRequestFields', {}],
+    ['reasoning_efort', 'none'],
+  ])('refuses %s', (key, value) => {
+    for (const field of fields) {
+      const block = { [field]: { [key]: value } };
+      expect(baseEndpointSchema.safeParse(block).success).toBe(false);
+      expect(azureEndpointSchema.safeParse({ ...azure, ...block }).success).toBe(false);
+      expect(configSchema.safeParse({ version: '1.0.0', endpoints: { all: block } }).success).toBe(
+        false,
+      );
+    }
+  });
+});
+
 describe('azureEndpointSchema', () => {
   it('silently strips plugins field', () => {
     const result = azureEndpointSchema.safeParse({
@@ -1467,6 +1582,51 @@ describe('configSchema fileSearchMaxLength', () => {
 });
 
 describe('configSchema skillSync', () => {
+  it.each([undefined, true, false])('accepts source sharePublicly=%s', (sharePublicly) => {
+    const result = configSchema.safeParse({
+      version: '1.3.13',
+      skillSync: {
+        github: {
+          enabled: true,
+          sources: [
+            {
+              id: 'skills',
+              owner: 'example',
+              repo: 'skills',
+              paths: ['skills'],
+              credentialKey: 'github-skills',
+              sharePublicly,
+            },
+          ],
+        },
+      },
+    });
+    expect(result.success).toBe(true);
+    expect(result.data?.skillSync?.github?.sources[0]?.sharePublicly).toBe(sharePublicly);
+  });
+
+  it.each(['false', 0, null])('rejects non-boolean source sharePublicly=%s', (sharePublicly) => {
+    const result = configSchema.safeParse({
+      version: '1.3.13',
+      skillSync: {
+        github: {
+          enabled: true,
+          sources: [
+            {
+              id: 'skills',
+              owner: 'example',
+              repo: 'skills',
+              paths: ['skills'],
+              credentialKey: 'github-skills',
+              sharePublicly,
+            },
+          ],
+        },
+      },
+    });
+    expect(result.success).toBe(false);
+  });
+
   it('accepts a GitHub skill sync source with explicit paths and credential key', () => {
     const result = configSchema.safeParse({
       version: '1.3.11',
@@ -2414,6 +2574,19 @@ describe('resolveLocalizedString', () => {
   });
 });
 
+describe('configSchema envDestinations', () => {
+  const parse = (envDestinations: unknown) =>
+    configSchema.safeParse({ version: '1.3.19', envDestinations }).success;
+
+  it('lists addresses by variable name, and is set by librechat.yaml alone', () => {
+    expect(parse({ GATEWAY_KEY: ['https://gateway.example.com/v1', '${GATEWAY_URL}'] })).toBe(true);
+    expect(parse({ '${GATEWAY_KEY}': ['https://gateway.example.com'] })).toBe(false);
+    expect(parse({ GATEWAY_KEY: [] })).toBe(false);
+    expect(parse({ GATEWAY_KEY: 'https://gateway.example.com' })).toBe(false);
+    expect(BASE_ONLY_CONFIG_SECTIONS).toContain('envDestinations');
+  });
+});
+
 describe('configSchema langfuse', () => {
   it('accepts tenant Langfuse connection config', () => {
     const result = configSchema.safeParse({
@@ -2453,6 +2626,14 @@ describe('configSchema langfuse', () => {
     });
 
     expect(result.success).toBe(true);
+  });
+
+  it('preserves supported trace scopes and rejects unknown values', () => {
+    const config = (scope: string) => ({ version: '1.3.7', langfuse: { trace: { scope } } });
+    for (const scope of ['all', 'agents']) {
+      expect(configSchema.parse(config(scope)).langfuse?.trace?.scope).toBe(scope);
+    }
+    expect(configSchema.safeParse(config('approved')).success).toBe(false);
   });
 
   it('accepts trace identity and metadata allowlists', () => {

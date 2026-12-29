@@ -231,10 +231,11 @@ describe('HoverButtons', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
-  it('draws Delete message as a plain menu row in the destructive ink, without a tooltip', () => {
+  it('draws Delete message as a plain menu row in the primary ink, without a tooltip', () => {
     renderButtons({ renderDeleteDialog: () => null });
     const remove = deleteItem();
-    expect(remove).toHaveClass('text-text-destructive');
+    expect(remove).toHaveClass('text-text-primary');
+    expect(remove).not.toHaveClass('text-text-destructive');
     expect(remove.className).not.toMatch(/bg-surface-destructive|destructive-soft/);
     fireEvent.mouseEnter(remove);
     fireEvent.focus(remove);
@@ -467,5 +468,47 @@ describe('HoverButtons', () => {
       expect(renders).toHaveBeenCalledTimes(2);
       expect(screen.queryByTestId('regenerate-generation-button')).toBeNull();
     });
+  });
+
+  it('keeps Regenerate enabled and keyboard-reachable on a blank stopped answer', () => {
+    const emptyStopped = {
+      ...answer,
+      text: '',
+      content: [],
+      unfinished: true,
+      error: false,
+    } as TMessage;
+    const regenerate = jest.fn();
+    render(
+      <ChatContext.Provider
+        value={{ index: 0, isSubmitting: false, readOnly: false } as ChatContract}
+      >
+        <MessagesHostProvider
+          host={createMessagesHost({ useGetMessages: () => () => [question, emptyStopped] })}
+        >
+          <HoverButtons
+            index={0}
+            isLast={true}
+            isEditing={false}
+            message={emptyStopped}
+            conversation={conversation}
+            enterEdit={jest.fn()}
+            regenerate={regenerate}
+            handleContinue={jest.fn()}
+            copyToClipboard={jest.fn()}
+            getCanCopy={() => false}
+            latestMessageId={emptyStopped.messageId}
+          />
+        </MessagesHostProvider>
+      </ChatContext.Provider>,
+    );
+    const button = screen.getByRole('button', { name: 'Regenerate' });
+    expect(button).toBeEnabled();
+    expect(button).not.toHaveAttribute('aria-hidden');
+    expect(button).not.toHaveAttribute('tabindex', '-1');
+    button.focus();
+    expect(button).toHaveFocus();
+    fireEvent.click(button);
+    expect(regenerate).toHaveBeenCalledTimes(1);
   });
 });

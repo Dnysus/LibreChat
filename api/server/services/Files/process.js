@@ -1,5 +1,4 @@
 const fs = require('fs');
-const path = require('path');
 const mime = require('mime');
 const { v4 } = require('uuid');
 const {
@@ -15,8 +14,6 @@ const {
   removeNullishValues,
   getEndpointFileConfig,
   resolveUploadLLMDeliveryPath,
-  isNativelyReadableText,
-  resolveUploadDestination,
   resolveSandboxFilename,
   canToolResourceConsume,
   isMessageFileUpload,
@@ -26,23 +23,25 @@ const {
 } = require('librechat-data-provider');
 const { logger, runAsSystem } = require('@librechat/data-schemas');
 const {
+  isRagEnabled,
   sanitizeFilename,
-  generatedImageNames,
   getSafeErrorMetadata,
   isMissingStorageError,
   createDeleteFileWithSecondaryStorage,
   finalizeFileDeletion,
   parseText,
   processAudioFile,
+  extractContextText,
   extractDocumentText,
   extractInspectableFileText,
+  persistExtractedTextFile,
   assertExtractedTextInspectable,
   getFileExtractionLogDetails,
   getUploadExtractedTextPlan,
-  resolveUploadFallbackText,
+  resolveUploadFallback,
   UPLOAD_EXTRACTED_TEXT_PLANS,
-  MAX_STORED_EXTRACTED_TEXT_BYTES,
-  inspectContent,
+  abortOnClose,
+  inspectLargeContent,
   extractFileContent,
   hasActiveFileFieldPolicy,
   sendUploadSuccess,
@@ -52,17 +51,23 @@ const {
   createRecordExists,
   createStoredUploadDelete,
   withStoredUploadCleanup,
+  createOwnedFileWriter,
   recordAgentUpload,
   resolveAgentUploadBasePath,
   shouldConvertAgentUploadImage,
   startFileSweeps,
+  deleteAgentWithFiles: deleteAgentWithFilesAndDeps,
   resolveToolRoleGrants,
+  resolveAgentUploadRouting,
   createCodeApiRateLimitBudget,
   getCodeApiUploadOptions,
   createOCRAuthLoader,
   withCodeApiUploadRecovery,
   failUnresolvedFile,
   isLeader,
+  isShutdownInProgress,
+  uploadImageBuffer: uploadImageBufferWithDeps,
+  saveBase64Image: saveBase64ImageWithDeps,
 } = require('@librechat/api');
 const { resizeAndConvert, resizeImageBuffer } = require('~/server/services/Files/images');
 const { loadAuthValues } = require('~/server/services/Tools/credentials');
@@ -72,7 +77,8 @@ const { getFileStrategy } = require('~/server/utils/getFileStrategy');
 const { checkCapability } = require('~/server/services/Config');
 const { LB_QueueAsyncCall } = require('~/server/utils/queue');
 const { getRetentionExpiry, getAgentFileRetentionExpiry } = require('./retention');
-const { getStrategyFunctions } = require('./strategies');
+const { getStrategyFunctions, readRemoteFileBuffer } = require('./strategies');
+const { uploadRegistry } = require('./Code/uploads');
 const { STTService } = require('./Audio/STTService');
 const db = require('~/models');
 const { getFileStorage } = require('~/server/services/Files/operations');
@@ -178,6 +184,12 @@ const getDeleteMethod = ({ source, deletionMethods }) => {
   return deleteFile;
 };
 
+const createOwnedFile = createOwnedFileWriter({
+  createFile: (...args) => db.createFile(...args),
+  isOwnerActive: (userId) => db.isAgentTriggerPrincipalActive(userId),
+  removeRecord: (fileId) => db.deleteFile(fileId),
+});
+
 const resolveUploadDeleteFile = (source) =>
   createStoredUploadDelete({
     source,
@@ -201,6 +213,8 @@ const resolveUploadDeleteFile = (source) =>
 const processDeleteRequest = async ({ req, files }) => {
   const resolvedFileIds = new Set();
   const failedFileIds = new Set();
+  const removedFileIds = new Set();
+  const ragEnabled = isRagEnabled(process.env.RAG_API_URL);
   const deletionMethods = {};
   const promises = [];
 
@@ -224,6 +238,8 @@ const processDeleteRequest = async ({ req, files }) => {
         isFileStorageClean: db.isFileStorageClean,
         fileStorage: getFileStorage(),
         logger,
+        ragEnabled,
+        onRemoval: () => removedFileIds.add(file.file_id),
       }),
       promises,
       resolvedFileIds,
@@ -236,16 +252,35 @@ const processDeleteRequest = async ({ req, files }) => {
     {
       deletedFileIds: [...resolvedFileIds],
       failedFileIds: [...failedFileIds],
+      removedFileIds,
       files,
       userId: req.user.id,
+      tenantId: req.user.tenantId,
+      settleHours: req.config?.fileConfig?.vectorUploadSettleHours,
+      fileConfig: req.config?.fileConfig,
+      ragEnabled,
     },
     {
       deleteFiles: db.deleteFiles,
+      getClaimedFiles: db.getClaimedFiles,
       removeAgentResourceFilesFromAllAgents: db.removeAgentResourceFilesFromAllAgents,
+      failTrashedFiles: db.failTrashedFiles,
       logger,
     },
   );
 };
+
+/** Deletes an agent and moves the deleter's unused uploads for it to Trash. */
+const deleteAgentWithFiles = (search, req) =>
+  deleteAgentWithFilesAndDeps(
+    { search, req },
+    {
+      deleteAgent: db.deleteAgent,
+      getAgentUploadIds: db.getAgentUploadIds,
+      getUsedFileIds: db.getUsedFileIds,
+      trashFile: db.trashFile,
+    },
+  );
 
 /**
  * Deletes expired file storage before removing the corresponding File records.
@@ -266,6 +301,7 @@ async function sweepExpiredFiles(options = {}) {
     incrementFileDeletionAttempts: db.incrementFileDeletionAttempts,
     deferExpiredFile: db.deferExpiredFile,
     releaseHeldFiles: db.releaseHeldFiles,
+    isShuttingDown: isShutdownInProgress,
     logger,
   });
 }
@@ -278,6 +314,7 @@ function startExpiredFileSweep(options = {}) {
     sweepExpiredFiles,
     runAsSystem,
     isLeader,
+    isShuttingDown: isShutdownInProgress,
     logger,
   });
 }
@@ -492,7 +529,9 @@ const processImageFile = async ({ req, res, metadata, returnFile = false, sseStr
     return fileInfo;
   }
 
-  const result = await withStoredUploadCleanup(storedCleanup, () => db.createFile(fileInfo, true));
+  const result = await withStoredUploadCleanup(storedCleanup, () =>
+    createOwnedFile(fileInfo, true),
+  );
   sendUploadSuccess(res, sseStream, 'File uploaded and processed successfully', result);
 };
 
@@ -507,64 +546,18 @@ const processImageFile = async ({ req, res, metadata, returnFile = false, sseStr
  * @param {{ buffer: Buffer, width: number, height: number, bytes: number, filename: string, type: string, file_id: string }} [params.metadata] - Required metadata for the file if resize is false.
  * @returns {Promise<{ filepath: string, filename: string, source: string, type: string}>}
  */
-const uploadImageBuffer = async ({ req, context, metadata = {}, resize = true }) => {
-  const retentionExpiryPromise = getRetentionExpiry(req);
-  const appConfig = req.config;
-  const source = getFileStrategy(appConfig, { isImage: true });
-  const { saveBuffer } = getStrategyFunctions(source);
-  let { buffer, width, height, bytes, filename, file_id, type } = metadata;
-  if (resize) {
-    file_id = v4();
-    type = `image/${appConfig.imageOutputType}`;
-    ({ buffer, width, height, bytes } = await resizeAndConvert({
-      inputBuffer: buffer,
-      desiredFormat: appConfig.imageOutputType,
-    }));
-    filename = `${path.basename(req.file.originalname, path.extname(req.file.originalname))}.${
-      appConfig.imageOutputType
-    }`;
-  }
-  const fileName = `${file_id}-${filename}`;
-  const filepath = await saveBuffer({
-    userId: req.user.id,
-    fileName,
-    buffer,
-    tenantId: req.user.tenantId,
-  });
-  const storageMetadata = getStorageMetadata({ filepath, source });
-  const storedCleanup = {
-    req,
-    logger,
+const uploadImageBuffer = (params) =>
+  uploadImageBufferWithDeps(params, {
+    getRetentionExpiry,
+    getFileStrategy,
+    getStrategyFunctions,
+    getStorageMetadata,
+    resizeAndConvert,
+    createFile: db.createFile,
     recordExists: fileRecordExists,
-    resolveDeleteFile: () => getStrategyFunctions(source).deleteFile,
-    stored: { file_id, filepath, source, ...storageMetadata },
-  };
-  return await withStoredUploadCleanup(
-    { ...storedCleanup, trackWrite: true },
-    async (beginWrite) => {
-      const retentionExpiry = await retentionExpiryPromise;
-      beginWrite();
-      return db.createFile(
-        {
-          user: req.user.id,
-          file_id,
-          bytes,
-          filepath,
-          ...storageMetadata,
-          filename,
-          context,
-          source,
-          type,
-          width,
-          ...retentionExpiry,
-          height,
-          tenantId: req.user.tenantId,
-        },
-        true,
-      );
-    },
-  );
-};
+    logger,
+    createId: v4,
+  });
 
 /** Reader-facing names for the destinations an upload can be rejected against. */
 const TOOL_RESOURCE_LABELS = {
@@ -573,43 +566,6 @@ const TOOL_RESOURCE_LABELS = {
   [EToolResources.context]: 'text context',
   [EToolResources.image_edit]: 'image editing',
   [EToolResources.ocr]: 'OCR',
-};
-
-/** Capability gate for each tool that can consume a file kept off the model path. */
-const CONSUMER_CAPABILITIES = [
-  [EToolResources.execute_code, AgentCapabilities.execute_code],
-  [EToolResources.file_search, AgentCapabilities.file_search],
-];
-
-/**
- * Narrows an agent's tools to those this deployment will actually honor. Filing a file
- * under a disabled capability fails the upload on a rule the agent's tool order picked.
- */
-const filterEnabledConsumers = async (req, agentTools, roleGrants) => {
-  if (!agentTools?.length) {
-    return agentTools;
-  }
-  const candidates = CONSUMER_CAPABILITIES.filter(([resource]) => agentTools.includes(resource));
-  if (candidates.length === 0) {
-    return agentTools;
-  }
-  const enabled = await Promise.all(
-    candidates.map(([, capability]) => checkCapability(req, capability)),
-  );
-  const disabled = new Set(
-    candidates
-      .filter(([resource], index) => {
-        if (!enabled[index]) {
-          return true;
-        }
-        if (resource === EToolResources.execute_code) {
-          return roleGrants?.runCode === false;
-        }
-        return resource === EToolResources.file_search && roleGrants?.fileSearch === false;
-      })
-      .map(([resource]) => resource),
-  );
-  return disabled.size > 0 ? agentTools.filter((tool) => !disabled.has(tool)) : agentTools;
 };
 
 const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
@@ -641,52 +597,24 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
     }
   }
 
-  const llmDeliveryPath = resolveUploadLLMDeliveryPath({
-    toolResource: tool_resource,
+  const { llmDeliveryPath, destination, toolRoleGrants } = await resolveAgentUploadRouting({
+    req,
+    metadata,
     mimeType: file.mimetype,
+    endpoint,
     endpointConfig,
     fileConfig,
-    endpoint,
-    endpointProvider: getCustomEndpointProvider(appConfig?.endpoints?.custom, endpoint),
-    useResponsesApi: isResponsesApiUpload(metadata.useResponsesApi ?? req.body?.useResponsesApi),
-    sttConfigured: isSpeechProviderConfigured(appConfig?.speech?.stt),
-  });
-
-  /* Destination and acceptability are one decision, made by shared policy rather than
-   * rebuilt here. `agentTools` is undefined when no agent record backs the upload. */
-  /* Only a permanent agent upload can land on a context resource, so the capability is
-   * looked up only there and the common attachment path pays nothing for it. */
-  const contextEnabled =
-    messageAttachment || agent_id == null
-      ? undefined
-      : await checkCapability(req, AgentCapabilities.context);
-  const hasRoleGatedConsumer =
-    tool_resource === EToolResources.execute_code ||
-    tool_resource === EToolResources.file_search ||
-    metadata.agentTools?.some(
-      (tool) => tool === EToolResources.execute_code || tool === EToolResources.file_search,
-    );
-  const toolRoleGrants = hasRoleGatedConsumer
-    ? await resolveToolRoleGrants({
+    customEndpoints: appConfig?.endpoints?.custom,
+    sttConfig: appConfig?.speech?.stt,
+    isMessageAttachment: messageAttachment,
+    hasAgent: agent_id != null,
+    checkCapability,
+    resolveRoleGrants: () =>
+      resolveToolRoleGrants({
         req,
         getRoleByName: db.getRoleByName,
         context: 'fileUpload',
-      })
-    : undefined;
-  const destination = resolveUploadDestination({
-    toolResource: tool_resource,
-    deliveryPath: llmDeliveryPath,
-    mimeType: file.mimetype,
-    agentTools: await filterEnabledConsumers(req, metadata.agentTools, toolRoleGrants),
-    hasAgent: agent_id != null,
-    isMessageAttachment: messageAttachment,
-    /* A message attachment can acquire a file-tool consumer later in the same draft or
-     * on a later turn. This deliberately includes saved agents whose persisted tools are
-     * empty: skills and per-turn tool selection are not represented by agent.tools.
-     * Audio has no deferred file-tool contract and still requires STT. Permanent agent
-     * uploads must be filed under a durable resource before returning. */
-    allowUnknownMessageConsumer: messageAttachment && !file.mimetype.startsWith('audio/'),
-    contextEnabled,
+      }),
   });
 
   if (destination.rejection === 'no-consumer') {
@@ -777,50 +705,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
       });
     const { fileLabel: extractionFileLabel } = getExtractionLogDetails(undefined);
 
-    /**
-     * @param {object} params
-     * @param {string} params.text
-     * @param {boolean} params.isTranscript
-     * @return {Promise<void>}
-     */
-    const createTextFile = async ({ text, isTranscript = false }) => {
-      if (!isTranscript) {
-        assertExtractedTextInspectable({
-          filters: appConfig?.filters,
-          text,
-        });
-      }
-      const textBytes = Buffer.byteLength(text, 'utf8');
-      if (textBytes > MAX_STORED_EXTRACTED_TEXT_BYTES) {
-        throw new Error(
-          `Extracted text from "${file.originalname}" exceeds the ${MAX_STORED_EXTRACTED_TEXT_BYTES / megabyte}MB storage limit (${Math.round(textBytes / megabyte)}MB). Try a shorter document.`,
-        );
-      }
-      if (
-        hasActiveFileFieldPolicy(appConfig?.filters, [
-          isTranscript ? 'transcript' : 'extracted_text',
-        ])
-      ) {
-        const content = isTranscript ? { transcript: text } : { extractedText: text };
-        const finding = inspectContent(extractFileContent(content), {
-          filters: appConfig.filters,
-        });
-        if (finding != null) {
-          const blockResponse = contentFilterBlockResponse(finding);
-          if (sseStream) {
-            sseStream.sendError({
-              ...blockResponse,
-              code: 400,
-              temp_file_id,
-              tool_resource,
-              display_to_user: true,
-            });
-          } else {
-            res.status(400).json(blockResponse);
-          }
-          return;
-        }
-      }
+    const storeTextFile = async (text) => {
       const isImageFile = file.mimetype.startsWith('image');
       const source = getFileStrategy(appConfig, { isImage: isImageFile });
       const { handleFileUpload } = getStrategyFunctions(source);
@@ -879,15 +764,46 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
         ...retentionExpiry,
       };
 
-      const result = await recordAgentUpload({
+      return recordAgentUpload({
         cleanup: storedCleanup,
         link: agentFileLink,
         addLink: db.addAgentResourceFile,
         removeLinks: db.removeAgentResourceFiles,
-        createRecord: () => db.createFile(fileInfo, true),
+        createRecord: () => createOwnedFile(fileInfo, true),
       });
-      sendUploadSuccess(res, sseStream, 'Agent file uploaded and processed successfully', result);
     };
+
+    /**
+     * @param {object} params
+     * @param {string} params.text
+     * @param {boolean} [params.isTranscript]
+     * @return {Promise<void>}
+     */
+    const createTextFile = ({ text, isTranscript = false }) =>
+      persistExtractedTextFile({
+        text,
+        isTranscript,
+        filename: file.originalname,
+        filters: appConfig?.filters,
+        tempFileId: temp_file_id,
+        toolResource: tool_resource,
+        res,
+        sseStream,
+        assertInspectable: assertExtractedTextInspectable,
+        hasActiveFieldPolicy: hasActiveFileFieldPolicy,
+        extractContent: extractFileContent,
+        inspectContent: inspectLargeContent,
+        getSignal: () => abortOnClose(res),
+        formatBlockResponse: contentFilterBlockResponse,
+        sendSuccess: (result) =>
+          sendUploadSuccess(
+            res,
+            sseStream,
+            'Agent file uploaded and processed successfully',
+            result,
+          ),
+        store: storeTextFile,
+      });
 
     const fileConfig = mergeFileConfig(appConfig.fileConfig);
     const extractedTextPlan = getUploadExtractedTextPlan({
@@ -960,58 +876,31 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
       throw new Error(`File type ${file.mimetype} is not supported for text parsing.`);
     }
 
-    /**
-     * A document type the admin routed to configured text extraction: prefer RAG `/text`, but fall
-     * back to the built-in document parser (not raw native text) when RAG is unavailable, so a
-     * transient outage doesn't degrade a docx/pdf to unreadable bytes. Only the RAG extraction is
-     * inside the fallback catch: a downstream persistence failure (size guard, DB, agent-resource
-     * mutation) must surface as itself, not trigger a second extraction attempt.
-     */
-    if (shouldUseConfiguredText) {
-      let configuredText;
-      try {
-        configuredText = await parseText({ req, file, file_id, allowNativeFallback: false });
-      } catch (err) {
-        const { errorMetadata } = getExtractionLogDetails(err);
-        logger.warn(
-          `[processAgentFileUpload] Configured RAG text extraction unavailable for ${extractionFileLabel}, using built-in document parser:`,
-          errorMetadata,
-        );
-        const documentText = await extractInspectableFileText({
-          filters: appConfig?.filters,
-          extract: resolveDocumentText,
-        });
-        if (!documentText) {
-          throw new Error(
-            `Unable to extract text from "${file.originalname}". RAG text extraction was unavailable and the built-in parser produced no result.`,
-          );
-        }
-        const { text } = documentText;
-        return await createTextFile({ text });
-      }
-      return await createTextFile({ text: configuredText.text });
-    }
-
-    /* The native reader decodes whatever bytes it is given as UTF-8, which is meaningful
-     * only for types that are already text. For anything else, a raster image on a
-     * deployment without OCR being the case in point, it would store mojibake as the
-     * file's text, so a real extractor is required and its absence surfaces as an error
-     * rather than as nonsense content. */
-    const { text } = await extractInspectableFileText({
+    const { text } = await extractContextText({
+      mimeType: file.mimetype,
+      filename: file.originalname,
+      fileLabel: extractionFileLabel,
+      shouldUseConfiguredText,
       filters: appConfig?.filters,
-      extract: () =>
+      parseText: (allowNativeFallback) =>
         parseText({
           req,
           file,
           file_id,
-          allowNativeFallback: isNativelyReadableText(file.mimetype),
+          allowNativeFallback,
+          ragApiUrl: process.env.RAG_API_URL,
+          allowWindows1252: fileConfig.text?.allowWindows1252Fallback ?? true,
         }),
+      resolveDocumentText,
+      extractInspectable: extractInspectableFileText,
+      log: logger,
+      details: getExtractionLogDetails,
     });
     return await createTextFile({ text });
   }
 
   /* Extracted before storage, which may move the temporary upload the extractors read. */
-  const fallbackText = await resolveUploadFallbackText({
+  const { text: fallbackText, warning: fallbackWarning } = await resolveUploadFallback({
     req,
     file,
     fileId: file_id,
@@ -1020,6 +909,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
     isMessageAttachment: messageAttachment,
     endpointConfig,
     filters: appConfig?.filters,
+    signal: abortOnClose(res),
   });
 
   // Dual storage pattern for RAG files: Storage + Vector DB
@@ -1130,7 +1020,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
     let uploaded;
     try {
       uploaded = await withCodeApiUploadRecovery({
-        registry: req.app?.locals?.codeApiUploadRegistry,
+        registry: uploadRegistry,
         scope: uploadOptions.scope,
         concurrency: uploadOptions.concurrency,
         label: `uploading "${sandboxFilename}" to the code environment`,
@@ -1253,96 +1143,31 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
     link: agentFileLink,
     addLink: db.addAgentResourceFile,
     removeLinks: db.removeAgentResourceFiles,
-    createRecord: () => db.createFile(fileInfo, true),
+    createRecord: () => createOwnedFile(fileInfo, true),
   });
 
-  sendUploadSuccess(res, sseStream, 'Agent file uploaded and processed successfully', result);
+  sendUploadSuccess(
+    res,
+    sseStream,
+    'Agent file uploaded and processed successfully',
+    result,
+    fallbackWarning,
+  );
 };
 
-/**
- * Converts a base64 string to a buffer.
- * @param {string} base64String
- * @returns {Buffer<ArrayBufferLike>}
- */
-function base64ToBuffer(base64String) {
-  try {
-    const typeMatch = base64String.match(/^data:([A-Za-z-+/]+);base64,/);
-    const type = typeMatch ? typeMatch[1] : '';
-
-    const base64Data = base64String.replace(/^data:([A-Za-z-+/]+);base64,/, '');
-
-    if (!base64Data) {
-      throw new Error('Invalid base64 string');
-    }
-
-    return {
-      buffer: Buffer.from(base64Data, 'base64'),
-      type,
-    };
-  } catch (error) {
-    throw new Error(`Failed to convert base64 to buffer: ${error.message}`);
-  }
-}
-
-async function saveBase64Image(
-  url,
-  { req, file_id: _file_id, filename: _filename, endpoint, context, resolution },
-) {
-  const retentionExpiryPromise = getRetentionExpiry(req);
-  const appConfig = req.config;
-  const effectiveResolution = resolution ?? appConfig.fileConfig?.imageGeneration ?? 'high';
-  const file_id = _file_id ?? v4();
-  const { buffer: inputBuffer, type: declaredType } = base64ToBuffer(url);
-
-  const image = await resizeImageBuffer(inputBuffer, effectiveResolution, endpoint);
-  /** Sharp re-encodes what it resizes, so the bytes being saved are not necessarily in the
-   * format the data URL declared — an SVG arrives here and is rasterized to PNG. The record has
-   * to describe the bytes, because `file.type` is handed to providers verbatim as `media_type`
-   * (Anthropic), `inlineData.mimeType` (Google), and the `data:` prefix (OpenAI). */
-  const type = image.type ?? declaredType;
-  const { filename, key } = generatedImageNames(file_id, _filename, mime.getExtension(type));
-  const source = getFileStrategy(appConfig, { isImage: true });
-  const { saveBuffer } = getStrategyFunctions(source);
-  const filepath = await saveBuffer({
-    userId: req.user.id,
-    fileName: key,
-    buffer: image.buffer,
-    tenantId: req.user.tenantId,
-  });
-  const storageMetadata = getStorageMetadata({ filepath, source });
-  const storedCleanup = {
-    req,
-    logger,
+function saveBase64Image(url, params) {
+  return saveBase64ImageWithDeps(url, params, {
+    getRetentionExpiry,
+    getFileStrategy,
+    getStrategyFunctions,
+    getStorageMetadata,
+    resizeImageBuffer,
+    getExtension: (type) => mime.getExtension(type),
+    createFile: db.createFile,
     recordExists: fileRecordExists,
-    resolveDeleteFile: () => getStrategyFunctions(source).deleteFile,
-    stored: { file_id, filepath, source, ...storageMetadata },
-  };
-  return await withStoredUploadCleanup(
-    { ...storedCleanup, trackWrite: true },
-    async (beginWrite) => {
-      const retentionExpiry = await retentionExpiryPromise;
-      beginWrite();
-      return db.createFile(
-        {
-          type,
-          source,
-          context,
-          file_id,
-          filepath,
-          ...storageMetadata,
-          filename: key,
-          originalName: filename,
-          user: req.user.id,
-          bytes: image.bytes,
-          width: image.width,
-          ...retentionExpiry,
-          height: image.height,
-          tenantId: req.user.tenantId,
-        },
-        true,
-      );
-    },
-  );
+    logger,
+    createId: v4,
+  });
 }
 
 /**
@@ -1453,8 +1278,10 @@ module.exports = {
   saveBase64Image,
   processImageFile,
   uploadImageBuffer,
+  readRemoteFileBuffer,
   sweepExpiredFiles,
   startExpiredFileSweep,
   processDeleteRequest,
+  deleteAgentWithFiles,
   processAgentFileUpload,
 };

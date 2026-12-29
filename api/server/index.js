@@ -15,14 +15,11 @@ const mongoSanitize = require('express-mongo-sanitize');
 const {
   logger,
   runAsSystem,
-  createRoleChangeSource,
   createSearchSourceStorage,
   createSearchOwnerReader,
   createSearchTitleReader,
   createPostgresDatabase,
 } = require('@librechat/data-schemas');
-const { CacheKeys } = require('librechat-data-provider');
-const getLogStores = require('~/cache/getLogStores');
 const {
   isEnabled,
   issueCsp,
@@ -33,6 +30,7 @@ const {
   applyCspNonce,
   createCspPolicy,
   shellCacheHeaders,
+  shellOpenerHeaders,
   escapeHtmlAttribute,
   ErrorController,
   memoryDiagnostics,
@@ -45,32 +43,20 @@ const {
   startDiscordApiWorker,
   QUERY_DEVTOOLS_HEADER,
   agentStartupIngressMiddleware,
-  initializeFileStorage,
-  initializeDeploymentSkills,
-  initializeDeploymentPlugins,
-  getDeploymentPluginSkills,
-  getDeploymentPluginHookCapabilities,
-  registerDeploymentPluginHooks,
-  hasDeploymentPluginHooks,
-  hasDeploymentPluginToolApprovalHooks,
-  setPluginHookSource,
-  loadToolApprovalHooks,
+  loadConfiguredToolApprovalHooks,
   maybeInjectQueryDevtoolsBootstrap,
   injectConfiguredFooterBootstrap,
   injectSidebarBootstrap,
   injectBrand,
   injectColorModeHandoff,
+  createAppRevision,
   readBundledThemeBoot,
   createDeploymentThemeShell,
   preAuthTenantMiddleware,
   mountImages,
   requestContextMiddleware,
   registerShutdownTask,
-  startRoleCacheInvalidation,
-  reportRoleCacheError,
-  reportRoleCacheInvalidation,
-  getRemainingShutdownMs,
-  registerBackgroundTaskShutdown,
+  runFailureShutdown,
   configureServerTimeouts,
   createReadinessHandler,
   createServerReadinessSettings,
@@ -83,21 +69,22 @@ const {
   updateInterfacePermissions,
   configureMessageFilterRegexValidator,
   configureFileConfigRegexEngine,
-  configureAgentEventRuntime,
-  createAgentEventTerminalHandler,
   createScheduleWriteGate,
   startCodeEnvironmentLifecycleReconciler,
+  stopCodeEnvironmentLifecycleReconciler,
   startMeiliRetention,
   mountProtectedSearch,
   waitForKeyvRedisClient,
-  warnOnUnreachableDeliveryPaths,
-  createCodeApiUploadRegistry,
-  createSdkModelHost,
-  createSdkFileHost,
   createRequestSanitizer,
   reportEndpointOverrides,
   getAgentCheckpointer,
-  parseTrustedProxyHops,
+  configureProxyTrust,
+  publicPageHeaders,
+  createAzureReplacer,
+  handleUncaughtErrors,
+  createRunQueueRouter,
+  createAutomationCaller,
+  createHostPrograms,
 } = require('@librechat/api');
 const { connectDb, indexSync } = require('~/db');
 const {
@@ -119,9 +106,17 @@ const createValidateImageRequest = require('./middleware/validateImageRequest');
 const { initializeGitHubSkillSync } = require('./services/Skills/sync');
 const { startSkillDeletionSweep } = require('./services/Skills/deletion');
 const {
+  startArtifactSweep,
+  closeArtifactChecker,
+  mountArtifactOrigin,
+} = require('./services/Exhibits');
+const { startMarketplaceJobs } = require('./services/Marketplace');
+const {
   initializeAgentTriggerService,
+  stopAgentTriggerService,
   enqueueAgentTrigger,
   isAgentTriggerServiceReady,
+  expediteCompletionWakeups,
 } = require('./services/Agents/triggers');
 const {
   initializeBackgroundResponses,
@@ -133,22 +128,20 @@ const {
   initializeChannelCleanup,
   stopChannelCleanup,
 } = require('./services/Channels');
-const { resumeAgentEventDetachedAction } = require('./services/Agents/detachedActionResume');
-const { promoteInterruptedRunSteers } = require('./controllers/agents/promotion');
 const subscriptionRuns = require('./services/Events/reconcile');
 const eventRuns = require('./services/Events/runs').reconciler;
 const redeliveries = require('./services/Events/redeliver');
 const renewals = require('./services/Events/renew');
 const tokenHooks = require('./services/Events/tokens').reconciler;
-const { initializeScheduleEngine, recordExpiredScheduleApproval } = require('./services/Schedules');
+const { signingSecret, readHostSettings, configureRunHost } = require('./services/Agents/host');
+const { configureGenerationStreams, startRuntime } = require('./services/runtime');
+const { initializeScheduleEngine } = require('./services/Schedules');
 const { jwtLogin, ldapLogin, passportLogin } = require('~/strategies');
 const { startExpiredFileSweep } = require('./services/Files/process');
 const { checkMigrations } = require('./services/start/migration');
 const optionalJwtAuth = require('./middleware/optionalJwtAuth');
 const initializeMCPs = require('./services/initializeMCPs');
 const { getAccessibleMCPServers } = require('./services/MCP');
-const { configureSubagentTaskRouting } = require('./services/Endpoints/agents/subagentThreadStore');
-const { configureTitleStream } = require('./services/Endpoints/agents/titles');
 const configureSocialLogins = require('./socialLogins');
 const createSpaFallback = require('./utils/fallback');
 const {
@@ -160,7 +153,6 @@ const {
 const staticCache = require('./utils/staticCache');
 const noIndex = require('./middleware/noIndex');
 const agentEventMethods = require('~/models');
-const configureGenerationStorage = require('./services/GenerationStorage');
 
 /** Route admin file-config MIME patterns through a linear-time engine (ReDoS-safe) on upload. */
 configureFileConfigRegexEngine();
@@ -173,13 +165,12 @@ const { PORT, HOST, ALLOW_SOCIAL_LOGIN, DISABLE_COMPRESSION, TRUST_PROXY } = pro
 // Allow PORT=0 to be used for automatic free port assignment
 const port = isNaN(Number(PORT)) ? 3080 : Number(PORT);
 const host = HOST || 'localhost';
-const trustedProxy = parseTrustedProxyHops(TRUST_PROXY);
 
 const app = express();
-app.locals.codeApiUploadRegistry = createCodeApiUploadRegistry();
 let serverReady = false;
 /** @type {import('@librechat/api').ScheduleEngineState} */
 let scheduleEngineState = 'starting';
+app.locals.scheduleEngineState = scheduleEngineState;
 
 const CHAT_START_RETRY_AFTER_SECONDS = '1';
 const rejectChatStartsUntilReady = createChatReadinessGate(() => serverReady, isShutdownInProgress);
@@ -188,44 +179,6 @@ const rejectScheduleWritesUntilReady = createScheduleWriteGate({
   getState: () => scheduleEngineState,
   retryAfterSeconds: CHAT_START_RETRY_AFTER_SECONDS,
 });
-
-const configureGenerationStreams = (appConfig) => {
-  configureGenerationStorage(appConfig);
-  GenerationJobManager.setApprovalExpiredHandler(recordExpiredScheduleApproval);
-  GenerationJobManager.setAdmissionGuard(agentEventMethods.isAgentTriggerPrincipalActive);
-  GenerationJobManager.setTerminalHostActionHandler(
-    createAgentEventTerminalHandler(agentEventMethods, {
-      resumeDetachedAction: resumeAgentEventDetachedAction,
-    }),
-  );
-  GenerationJobManager.setInterruptedGenerationHandler(promoteInterruptedRunSteers);
-  GenerationJobManager.initialize();
-  // Stop active generations and close their SSE streams while the HTTP server drains.
-  registerShutdownTask(
-    'generation job manager prepare',
-    () => GenerationJobManager.prepareForShutdown(),
-    {
-      phase: 'pre-drain',
-      priority: 100,
-    },
-  );
-  /** Spend the shutdown budget that is actually left waiting for detached generations to
-   *  record their own provider drains, holding back a reserve for the tasks after this one.
-   *  Abandoning an unrecorded drain fences the next generation permanently. */
-  const destroyGenerationJobManager = () => {
-    const remaining = getRemainingShutdownMs();
-    return GenerationJobManager.destroy(
-      remaining == null
-        ? undefined
-        : { settlementBudgetMs: Math.max(0, remaining - SHUTDOWN_TEARDOWN_RESERVE_MS) },
-    );
-  };
-  // Tear down stream resources before shared caches and telemetry exporters shut down.
-  registerShutdownTask('generation job manager', destroyGenerationJobManager, { priority: 100 });
-};
-
-/** Reserved for the shutdown tasks that run after the generation job manager. */
-const SHUTDOWN_TEARDOWN_RESERVE_MS = 10_000;
 
 const startServer = async () => {
   await waitForKeyvRedisClient();
@@ -259,7 +212,8 @@ const startServer = async () => {
   });
 
   app.disable('x-powered-by');
-  app.set('trust proxy', trustedProxy);
+  configureProxyTrust(app, { trustProxy: TRUST_PROXY, logger });
+  app.set('json replacer', createAzureReplacer(process.env));
 
   /* Registered ahead of every route so health checks carry the headers too. */
   const securityHeaders = createSecurityHeaders();
@@ -295,6 +249,8 @@ const startServer = async () => {
   await initializeFavorites(await loadCustomConfig(false, { storageSelection: true }));
   registerShutdownTask('favorites persistence', closeFavorites, { priority: -100 });
   const appConfig = await getAppConfig({ baseOnly: true });
+  /** Merges the stored base config once, which reports the stored addresses that are refused. */
+  void getAppConfig().catch(() => undefined);
   const { checks: readinessChecks, openIdReadiness } = createServerReadinessSettings(
     appConfig?.config,
     {
@@ -307,6 +263,8 @@ const startServer = async () => {
       usePkce: isEnabled(process.env.OPENID_USE_PKCE),
     },
   );
+  registerShutdownTask('artifact checker', closeArtifactChecker, { phase: 'pre-drain' });
+  await mountArtifactOrigin(app, appConfig);
   await mountProtectedSearch(
     app,
     appConfig,
@@ -329,6 +287,7 @@ const startServer = async () => {
       logger,
     }),
   );
+  registerShutdownTask('stored Chat recovery', agentEventMethods.startChatPublicationRecovery());
   registerShutdownTask(
     'playground history recovery',
     startPlaygroundRecovery(
@@ -338,57 +297,28 @@ const startServer = async () => {
   );
   /* One ceiling for every idle recovery loop below; each keeps its own default while it is unset. */
   const idleCeilingMs = appConfig?.endpoints?.agents?.eventDriven?.idlePolling?.maxIntervalMs;
-  startCodeEnvironmentLifecycleReconciler({ mongoose, idleCeilingMs });
   registerShutdownTask(
-    'role cache invalidation',
-    await startRoleCacheInvalidation({
-      config: appConfig?.config?.roleCache,
-      cache: getLogStores(CacheKeys.ROLES),
-      open: createRoleChangeSource(mongoose),
-      onError: reportRoleCacheError,
-      onInvalidate: reportRoleCacheInvalidation,
-    }),
-    { priority: 50 },
+    'code environment lifecycle reconciler',
+    stopCodeEnvironmentLifecycleReconciler,
+    { phase: 'pre-drain' },
   );
-  app.locals.sdkFileHost = createSdkFileHost(appConfig?.endpoints?.agents?.sdkHostFiles);
-  app.locals.sdkModelHost = createSdkModelHost(appConfig?.endpoints?.agents?.sdkHostModels);
-  await configureSubagentTaskRouting(appConfig?.endpoints?.agents?.subagentActivity);
-  configureTitleStream();
-  registerBackgroundTaskShutdown({
-    interruptGraceMs: appConfig?.endpoints?.agents?.backgroundTasks?.shutdownInterruptGraceMs,
-  });
-  configureAgentEventRuntime(appConfig?.endpoints?.agents?.eventDriven);
-  warnOnUnreachableDeliveryPaths(appConfig);
-  initializeFileStorage(appConfig);
-  const projectRoot = path.resolve(__dirname, '../..');
-  // Plugin hooks execute only when the operator opts in via DEPLOYMENT_PLUGIN_HOOKS;
-  // without it, declared hook documents load as parsed-but-inert with a warning.
-  await initializeDeploymentPlugins({
-    projectRoot,
-    hookCapabilities: getDeploymentPluginHookCapabilities(),
-  });
-  // Hand the run seam its plugin-hook source without a packages/api-internal
-  // agents -> plugins import (see agents/hooks/source.ts).
-  setPluginHookSource({
-    hasHooks: hasDeploymentPluginHooks,
-    hasToolApprovalHooks: hasDeploymentPluginToolApprovalHooks,
-    register: registerDeploymentPluginHooks,
-  });
-  await initializeDeploymentSkills({
-    projectRoot,
-    additionalSkills: getDeploymentPluginSkills(),
-  });
+  startCodeEnvironmentLifecycleReconciler({ mongoose, getAppConfig, idleCeilingMs });
+  await startRuntime(app, appConfig);
   initializeGitHubSkillSync(appConfig);
-  startSkillDeletionSweep(appConfig.skillDeletion);
-  startExpiredFileSweep({ appConfig, loadAppConfig: getAppConfig });
+  const skillDeletionSweep = startSkillDeletionSweep(appConfig.skillDeletion);
+  registerShutdownTask('skill deletion sweep', skillDeletionSweep.stop, { phase: 'pre-drain' });
+  const artifactSweep = startArtifactSweep(appConfig);
+  registerShutdownTask('artifact sweep', artifactSweep.stop, { phase: 'pre-drain' });
+  const marketplaceJobs = startMarketplaceJobs(appConfig.config);
+  registerShutdownTask('marketplace jobs', marketplaceJobs.stop, { phase: 'pre-drain' });
+  const expiredFileSweep = startExpiredFileSweep({ appConfig, loadAppConfig: getAppConfig });
+  registerShutdownTask('file sweeps', expiredFileSweep.stop, { phase: 'pre-drain' });
   // Register any programmatic tool-approval policy hooks declared in
-  // `endpoints.agents.toolApproval.hooks`. Honor the `enabled` kill switch: when tool
-  // approval is off we pass no hooks, so a disabled endpoint imports/runs nothing (and any
-  // previously loaded batch is unregistered). Hooks are read from the BASE config only —
-  // they register once, process-wide; per-user/tenant differences belong inside the hook
-  // (via its context), not in per-override module lists.
-  const toolApproval = appConfig?.endpoints?.agents?.toolApproval;
-  await loadToolApprovalHooks(toolApproval?.enabled ? toolApproval.hooks : undefined, {
+  // `endpoints.agents.toolApproval.hooks`. They load even while the file leaves approval off,
+  // because an admin override can turn it on, and act only in runs where it is on. Hooks are
+  // read from the BASE config only: they register process-wide, so per-user/tenant differences
+  // belong inside the hook (via its context), not in per-override module lists.
+  await loadConfiguredToolApprovalHooks(appConfig, {
     basePath: path.resolve(__dirname, '../..'),
   });
   await runAsSystem(async () => {
@@ -409,6 +339,15 @@ const startServer = async () => {
 
   const indexPath = path.join(appConfig.paths.dist, 'index.html');
   let indexHTML = fs.readFileSync(indexPath, 'utf8');
+  const appRevision = createAppRevision({
+    html: indexHTML,
+    secret: process.env.JWT_SECRET,
+    startup: routes.config.buildStartupPayload(appConfig),
+    env: process.env,
+    enabled: appConfig?.interfaceConfig?.updateNotice !== false,
+  });
+  app.locals.appRevision = appRevision;
+  indexHTML = appRevision.tag(indexHTML);
 
   // In order to provide support to serving the application in a sub-directory
   // We need to update the base href if the DOMAIN_CLIENT is specified and not the root path
@@ -419,7 +358,7 @@ const startServer = async () => {
       : `${clientUrl.pathname}/`;
     if (baseHref !== '/') {
       logger.info(`Setting base href to ${baseHref}`);
-      indexHTML = indexHTML.replace(/base href="\/"/, `base href="${baseHref}"`);
+      indexHTML = indexHTML.replace(/base href="\/"/, () => `base href="${baseHref}"`);
     }
   }
 
@@ -445,9 +384,11 @@ const startServer = async () => {
 
   const cspPolicy = createCspPolicy();
   const shellCache = shellCacheHeaders(cspPolicy != null);
+  const shellOpener = shellOpenerHeaders(process.env);
 
   const sendIndexHtml = (req, res) => {
     res.set(shellCache);
+    res.set(shellOpener);
     res.vary(QUERY_DEVTOOLS_HEADER);
 
     const lang = req.cookies.lang || req.headers['accept-language']?.split(',')[0] || 'en-US';
@@ -469,6 +410,7 @@ const startServer = async () => {
     res.send(updatedIndexHtml);
   };
 
+  app.use(['/health', '/api'], appRevision.mark);
   app.get('/health', (_req, res) => res.status(200).send('OK'));
   app.get('/livez', (_req, res) => res.status(200).send('OK'));
   app.get(
@@ -495,8 +437,38 @@ const startServer = async () => {
   app.use('/api/agents/chat', agentStartupIngressMiddleware);
   app.use(metricsMiddleware);
   app.use(noIndex);
+  app.use('/share/artifact', publicPageHeaders);
   /** Signed provider deliveries: before every body parser, since the signature covers the raw body. */
   app.use('/api/agents/events/in', routes.ingress);
+  app.use(
+    '/api/agents/host',
+    createRunQueueRouter({
+      signingSecret,
+      settings: () => readHostSettings(appConfig),
+      service: { enqueue: enqueueAgentTrigger, expediteCompletionWakeups },
+      signIn: require('./services/Agents/signin'),
+      secrets: require('./services/Agents/secrets'),
+      approvals: require('./services/Agents/secrets'),
+      owners: require('./services/Agents/secrets'),
+      bindings: require('./services/Agents/secrets'),
+      servers: require('./services/Agents/servers'),
+      events: {
+        takeAnswer: (...run) => require('./services/Events/subject').takeAnswer(...run),
+        locate: (...asked) => require('./services/Events/watch').locate(...asked),
+      },
+      automations: {
+        automate: createAutomationCaller({
+          app,
+          getAppConfig,
+          getRoleByName,
+          schedules: () => require('./services/Schedules/write').scheduleTools,
+          subscriptions: () => require('./services/Events/subscribe'),
+        }),
+      },
+      charges: require('./services/Agents/secrets'),
+      violations: require('./services/Agents/secrets'),
+    }),
+  );
   app.use(excludeRumBodyParser(express.json({ limit: '3mb' })));
   app.use(excludeRumBodyParser(express.urlencoded({ extended: true, limit: '3mb' })));
   app.use(handleJsonParseError);
@@ -581,11 +553,15 @@ const startServer = async () => {
   app.use('/api/messages', routes.messages);
   app.use('/api/convos', routes.convos);
   app.use('/api/pull-requests', preAuthTenantMiddleware, routes.pullRequests);
+  app.use('/api/background-sign-in', preAuthTenantMiddleware, routes.backgroundSignIn);
+  app.use('/api/integrations', preAuthTenantMiddleware, routes.integrations);
   app.use('/api/traces', routes.traces);
   app.use('/api/presets', routes.presets);
   app.use('/api/projects', routes.projects);
+  app.use('/api/marketplace', routes.marketplace);
   app.use('/api/prompts', routes.prompts);
   app.use('/api/skills', routes.skills);
+  app.use('/api/artifacts', routes.exhibits);
   app.use('/api/categories', routes.categories);
   app.use('/api/endpoints', routes.endpoints);
   app.use('/api/balance', routes.balance);
@@ -600,6 +576,8 @@ const startServer = async () => {
     }),
     routes.staticRoute,
   );
+  /** Before `/api/share`, whose `/:shareId` routes would otherwise read `artifact` as a chat link. */
+  app.use('/api/share/artifact', routes.artifactShare);
   app.use('/api/share', preAuthTenantMiddleware, routes.share);
   app.use('/api/roles', routes.roles);
   app.use('/api/agents/chat', rejectChatStartsUntilReady);
@@ -638,6 +616,7 @@ const startServer = async () => {
   app.use(ErrorController);
 
   configureGenerationStreams(appConfig);
+  configureRunHost(appConfig);
   checkDiscordWorkerStreams(
     appConfig?.endpoints?.agents?.channels?.discord?.worker?.placement,
     GenerationJobManager.isRedis,
@@ -647,10 +626,19 @@ const startServer = async () => {
     enqueue: enqueueAgentTrigger,
     isReady: isAgentTriggerServiceReady,
   });
+  registerShutdownTask('agent trigger service', stopAgentTriggerService, {
+    phase: 'pre-drain',
+    priority: 105,
+  });
   const server = app.listen(port, host, async (err) => {
     if (err) {
       logger.error('Failed to start server:', err);
+      await runFailureShutdown({
+        server,
+        fallbackCleanup: [closeArtifactChecker, closeFavorites],
+      });
       process.exit(1);
+      return;
     }
 
     if (host === '0.0.0.0') {
@@ -671,7 +659,7 @@ const startServer = async () => {
      */
     try {
       await runAsSystem(async () => {
-        await initializeMCPs();
+        await initializeMCPs({ programs: createHostPrograms(readHostSettings(appConfig)) });
         await initializeOAuthReconnectManager();
       });
       /** Logs only, so readiness never waits on reading every config document. */
@@ -721,6 +709,7 @@ const startServer = async () => {
       await initializeChannelCleanup();
       startDiscordApiWorker(require('~/server/services/DiscordControl'));
       scheduleEngineState = scheduleEngineArmed ? 'armed' : 'unavailable';
+      app.locals.scheduleEngineState = scheduleEngineState;
       if (!scheduleEngineArmed) {
         // Terminal, not transient: arming is attempted once, so schedule writes are refused
         // for the life of this process. Logged at error level because the only other signal
@@ -735,6 +724,10 @@ const startServer = async () => {
     } catch (initErr) {
       serverReady = false;
       logger.error('Post-listen initialization failed:', initErr);
+      await runFailureShutdown({
+        server,
+        fallbackCleanup: [closeArtifactChecker, closeFavorites],
+      });
       process.exit(1);
     }
   });
@@ -759,93 +752,14 @@ const startServer = async () => {
  * `experimental.js`.
  */
 startServer().catch(async (err) => {
-  await closeFavorites().catch(() => undefined);
   logger.error('Failed to start server:', err);
+  await runFailureShutdown({
+    fallbackCleanup: [closeArtifactChecker, closeFavorites],
+  });
   process.exit(1);
 });
 
-let messageCount = 0;
-process.on('uncaughtException', (err) => {
-  if (!err.message.includes('fetch failed')) {
-    logger.error('There was an uncaught error:', err);
-  }
-
-  if (err.message && err.message?.toLowerCase()?.includes('abort')) {
-    logger.warn('There was an uncatchable abort error.');
-    return;
-  }
-
-  if (err.message.includes('GoogleGenerativeAI')) {
-    logger.warn(
-      '\n\n`GoogleGenerativeAI` errors cannot be caught due to an upstream issue, see: https://github.com/google-gemini/generative-ai-js/issues/303',
-    );
-    return;
-  }
-
-  if (err.message.includes('fetch failed')) {
-    if (messageCount === 0) {
-      logger.warn('Meilisearch error, search will be disabled');
-      messageCount++;
-    }
-
-    return;
-  }
-
-  if (err.message.includes('OpenAIError') || err.message.includes('ChatCompletionMessage')) {
-    logger.error(
-      '\n\nAn Uncaught `OpenAIError` error may be due to your reverse-proxy setup or stream configuration, or a bug in the `openai` node package.',
-    );
-    return;
-  }
-
-  if (err.stack && err.stack.includes('@librechat/agents')) {
-    logger.error(
-      '\n\nAn error occurred in the agents system. The error has been logged and the app will continue running.',
-      {
-        message: err.message,
-        stack: err.stack,
-      },
-    );
-    return;
-  }
-
-  if (isEnabled(process.env.CONTINUE_ON_UNCAUGHT_EXCEPTION)) {
-    logger.error('Unhandled error encountered. The app will continue running.', {
-      name: err?.name,
-      message: err?.message,
-      stack: err?.stack,
-    });
-    return;
-  }
-
-  process.exit(1);
-});
-
-/**
- * Unhandled promise rejection handler.
- *
- * Node 15+ terminates the process by default when a promise rejection is
- * unhandled. MCP OAuth reconnect storms and streamable-HTTP transport resets
- * can produce transient fire-and-forget rejections (ECONNRESET, token refresh
- * races) that are recoverable — the server should log and keep serving other
- * requests rather than silently crash under load.
- *
- * Non-Error reasons are forwarded as-is so structured payloads (e.g.
- * `{ code: "ECONNRESET", errno: -104 }`) survive instead of being collapsed to
- * "[object Object]" by `String()`.
- */
-process.on('unhandledRejection', (reason) => {
-  if (reason instanceof Error) {
-    logger.error('Unhandled promise rejection. The app will continue running.', {
-      name: reason.name,
-      message: reason.message,
-      stack: reason.stack,
-      cause: reason.cause,
-    });
-    return;
-  }
-  logger.error('Unhandled promise rejection. The app will continue running.', { reason });
-});
+handleUncaughtErrors({ keepRunning: isEnabled(process.env.CONTINUE_ON_UNCAUGHT_EXCEPTION) });
 
 /** Export app for easier testing purposes */
 module.exports = app;

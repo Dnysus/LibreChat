@@ -5,9 +5,8 @@ const {
   sendEvent,
   resolveMCPConnectionStatus,
   createMCPToolApprovalMetadata,
-  PENDING_STALE_MS,
   MCPOAuthHandler,
-  MCPTokenStorage,
+  getMCPOAuthFlowStatus,
   isMCPDomainAllowed,
   splitMCPToolKey,
   normalizeServerName,
@@ -22,7 +21,9 @@ const {
   processMCPEnv,
   createAgentMCPTool,
   reuseMCPAdmission,
-  preProcessGraphTokens,
+  resolveMCPConfigSnapshot,
+  hasDurableMCPAuthorization,
+  readDurableMCPAuthorization,
   createMCPReauthenticationPrompt,
   createMCPInitializationOAuthPrompts,
   createMCPAuthStepEmitter,
@@ -33,20 +34,21 @@ const {
   hasCustomUserVars,
   checkAccessWithRequestCache,
   getMissingCustomUserVars,
+  keepAgentKey,
+  createServerKeyReader,
   getServerCustomUserVars,
   requiresEphemeralUserConnection,
   requiresOAuthMachinery,
   containsGraphTokenPlaceholder,
   isOAuthServer,
-  isAbortError,
   isDirectOpenIDBearerRecoveryEnabled,
   bindScheduledMCPBearerInvocation,
   createMCPPermissionDeniedError,
   createMCPStructuredTool,
   buildMCPDomainValidationConfig,
   OpenIDReauthRequiredError,
-  MCPAuthenticationRefreshError,
-  MCPAuthenticationRejectedError,
+  isMCPToolFailure,
+  logMCPCallEnd,
   ScheduledMCPBearerError,
   createMCPOAuthCredentialsChanging,
   resolveMCPClientCapabilityProfile,
@@ -54,6 +56,7 @@ const {
   getMCPUserConnectionPoolKey,
   bindRunGrantInvocation,
   RunGrantPolicyError,
+  withMCPConversationId,
 } = require('@librechat/api');
 const {
   Time,
@@ -145,7 +148,12 @@ async function getAppConfigForRequest(req) {
 }
 
 async function getAppConfigForUser(userId, user) {
-  return await getAppConfig({ role: user?.role, tenantId: getTenantId(), userId });
+  return await getAppConfig({
+    role: user?.role,
+    tenantId: getTenantId(),
+    userId,
+    idOnTheSource: user?.idOnTheSource,
+  });
 }
 
 /**
@@ -294,21 +302,21 @@ async function getAccessibleMCPServers(userId, role) {
   return await resolveAllMcpConfigs(userId, role != null ? { role } : undefined);
 }
 
-async function resolveAllMcpConfigs(userId, user) {
+function resolveMcpConfigSnapshot(userId, user) {
   const registry = getMCPServersRegistry();
-  const appConfig = await getAppConfigForUser(userId, user);
-  let configServers = {};
-  try {
-    configServers = await registry.ensureConfigServers(appConfig?.mcpConfig || {});
-  } catch {
-    logger.warn('[resolveAllMcpConfigs] Config server resolution failed; continuing without');
-  }
-  const lookup = { idOnTheSource: user?.idOnTheSource };
-  if (user?.role) {
-    return await registry.getAllServerConfigs(userId, configServers, user.role, lookup);
-  }
+  return resolveMCPConfigSnapshot(userId, user, {
+    registry: {
+      ensureConfigServers: (config) => registry.ensureConfigServers(config),
+      getAllServerConfigs: (...args) => registry.getAllServerConfigs(...args),
+    },
+    load: () => getAppConfigForUser(userId, user),
+    logger,
+  });
+}
 
-  return await registry.getAllServerConfigs(userId, configServers, undefined, lookup);
+async function resolveAllMcpConfigs(userId, user) {
+  const { servers } = await resolveMcpConfigSnapshot(userId, user);
+  return servers;
 }
 
 /**
@@ -581,6 +589,7 @@ async function reconnectServer({
       signal,
       serverName,
       configServers,
+      ...keepAgentKey(serverConfig),
       oauthStart,
       oauthEnd: oauthPrompt.end,
       flowManager,
@@ -635,7 +644,9 @@ function createMCPTools(params) {
 }
 
 async function createMCPToolsImpl({
+  turnUsage,
   agentId,
+  agentTools,
   res,
   mcpPermissionContext,
   user,
@@ -653,6 +664,11 @@ async function createMCPToolsImpl({
   oboIdentityContext,
   mcpApps,
   imageInputMimeTypes,
+  fileTransferPolicy,
+  saveMCPFile,
+  detectMCPFileType,
+  reserveMCPFileDestination,
+  sandboxDirectory,
   streamId = null,
   jobCreatedAt,
   unattended,
@@ -731,7 +747,9 @@ async function createMCPToolsImpl({
   );
   for (const tool of result.tools) {
     const toolInstance = await createMCPTool({
+      turnUsage,
       agentId,
+      agentTools,
       res,
       mcpPermissionContext,
       user,
@@ -755,6 +773,11 @@ async function createMCPToolsImpl({
       oboIdentityContext,
       mcpApps,
       imageInputMimeTypes,
+      fileTransferPolicy,
+      saveMCPFile,
+      detectMCPFileType,
+      reserveMCPFileDestination,
+      sandboxDirectory,
       config: serverConfig,
     });
     if (toolInstance) {
@@ -1110,7 +1133,7 @@ function createToolInstance({
       const derivedSignal = config?.signal ? AbortSignal.any([config.signal]) : undefined;
       const mcpManager = getMCPManager(userId);
 
-      const { args: _args, stepId, ...toolCall } = config.toolCall ?? {};
+      const { args: _args, stepId, onProgress, question, ...toolCall } = config.toolCall ?? {};
       const flowId = `${serverName}:oauth_login:${config.metadata.thread_id}:${config.metadata.run_id}`;
       const oauthPrompt = createMCPReauthenticationPrompt({
         serverName,
@@ -1158,6 +1181,11 @@ function createToolInstance({
        * is required for OBO since the grant sends the access token to the IdP
        * as the jwt-bearer assertion.
        */
+      const effectiveRequestBody = withMCPConversationId(
+        config?.configurable?.requestBody ?? capturedRequestBody,
+        config?.metadata?.thread_id,
+      );
+
       return await oauthPrompt.run(() =>
         invokeTool(mcpManager, {
           scheduledBearerInvocation,
@@ -1171,12 +1199,16 @@ function createToolInstance({
           toolArguments,
           options: {
             signal: derivedSignal,
+            onprogress: onProgress,
           },
+          question,
           user: effectiveUser,
-          requestBody: config?.configurable?.requestBody ?? capturedRequestBody,
+          requestBody: effectiveRequestBody,
           requestScopedConnections:
             config?.configurable?.requestScopedConnections ?? capturedRequestScopedConnections,
           customUserVars,
+          findPluginAuthsByKeys: db.findPluginAuthsByKeys,
+          readServerKey: createServerKeyReader(db),
           flowManager,
           tokenMethods: {
             findToken,
@@ -1204,25 +1236,8 @@ function createToolInstance({
         }),
       );
     } catch (error) {
-      /** A user Stop aborts every in-flight call at once, and that rejection is
-       *  the cancellation working, so it must not reach error-level operational
-       *  alerts; the wrapping below still reports it to the turn. The error has
-       *  to look like an abort as well: a permission, OAuth, or upstream failure
-       *  can reject in the same tick as the Stop and must stay visible. */
-      if (
-        config?.signal?.aborted === true &&
-        (isAbortError(error) || error === config.signal.reason)
-      ) {
-        logger.debug(
-          `[MCP][${serverName}][${toolName}][User: ${userId}] Tool call cancelled by user abort`,
-        );
-        throw error;
-      } else {
-        logger.error(
-          `[MCP][${serverName}][${toolName}][User: ${userId}] Error calling MCP tool:`,
-          error,
-        );
-      }
+      const label = `[MCP][${serverName}][${toolName}][User: ${userId}]`;
+      if (logMCPCallEnd({ error, label, logger, signal: config?.signal })) throw error;
 
       // The schedule service checks the typed cause and verified job identity before
       // recording a durable tool failure; other tool errors are a cheap no-op.
@@ -1235,13 +1250,12 @@ function createToolInstance({
         serverName,
       });
 
-      /** Carries the actionable re-auth message; the substring heuristic below would misreport it as an OAuth configuration problem */
+      /** Preserve typed failures before applying the OAuth message heuristic. */
       if (
         error instanceof ScheduledMCPBearerError ||
         error instanceof RunGrantPolicyError ||
         error instanceof OpenIDReauthRequiredError ||
-        error instanceof MCPAuthenticationRefreshError ||
-        error instanceof MCPAuthenticationRejectedError
+        isMCPToolFailure(error)
       ) {
         throw error;
       }
@@ -1389,113 +1403,21 @@ async function checkOAuthFlowStatus(userId, serverName, tenantId = getTenantId()
 
   try {
     const flowState = await flowManager.getFlowState(flowId, 'mcp_oauth');
-    if (!flowState) {
-      return { hasActiveFlow: false, hasFailedFlow: false };
-    }
-
-    const flowAge = Date.now() - flowState.createdAt;
-    // Report active only while the flow is still usable (the handling/reuse window),
-    // not for the full Keyv retention TTL — otherwise the UI shows "connecting" for a
-    // flow the initiate/callback paths already reject, hiding the connect button.
-    const flowTTL = flowState.ttl || PENDING_STALE_MS;
-
-    if (flowState.status === 'FAILED' || (flowState.status === 'PENDING' && flowAge > flowTTL)) {
-      const wasCancelled = /abort|cancel/i.test(flowState.error ?? '');
-
-      if (wasCancelled) {
-        logger.debug(`[MCP Connection Status] Found cancelled OAuth flow for ${serverName}`, {
-          flowId,
-          status: flowState.status,
-          error: flowState.error,
-        });
-        return { hasActiveFlow: false, hasFailedFlow: false };
-      } else {
-        logger.debug(`[MCP Connection Status] Found failed OAuth flow for ${serverName}`, {
-          flowId,
-          status: flowState.status,
-          flowAge,
-          flowTTL,
-          timedOut: flowAge > flowTTL,
-          error: flowState.error,
-        });
-        return { hasActiveFlow: false, hasFailedFlow: true };
-      }
-    }
-
-    if (flowState.status === 'PENDING') {
-      logger.debug(`[MCP Connection Status] Found active OAuth flow for ${serverName}`, {
-        flowId,
-        flowAge,
-        flowTTL,
-      });
-      return { hasActiveFlow: true, hasFailedFlow: false };
-    }
-
-    return { hasActiveFlow: false, hasFailedFlow: false };
+    return getMCPOAuthFlowStatus(flowState, { flowId, serverName });
   } catch (error) {
     logger.error(`[MCP Connection Status] Error checking OAuth flows for ${serverName}:`, error);
     return { hasActiveFlow: false, hasFailedFlow: false };
   }
 }
 
-async function hasDurableMCPAuthorization(userId, serverName, config, runtimeContext = {}) {
-  const userMCPAuthMap =
-    runtimeContext.userMCPAuthMap ?? (await runtimeContext.loadUserMCPAuthMap?.());
-  const customUserVars = getServerCustomUserVars(userMCPAuthMap, serverName);
-  if (getMissingCustomUserVars(config, customUserVars).length > 0) {
-    return false;
-  }
+const authorizationDeps = {
+  findToken,
+  graphTokenResolver: getGraphApiToken,
+  resolveAllowlists: (scope) => getMCPServersRegistry().resolveAllowlists(scope),
+};
 
-  const dbSourced = isUserSourced(config);
-  const bindingConfig = {
-    ...config,
-    args: undefined,
-    env: undefined,
-    headers: undefined,
-    oauth_headers: undefined,
-  };
-  const graphProcessedConfig = dbSourced
-    ? bindingConfig
-    : await preProcessGraphTokens(bindingConfig, {
-        user: runtimeContext.user,
-        graphTokenResolver: getGraphApiToken,
-        scopes: process.env.GRAPH_API_SCOPES,
-      });
-  const runtimeConfig = processMCPEnv({
-    user: runtimeContext.user,
-    options: graphProcessedConfig,
-    dbSourced,
-    customUserVars,
-  });
-  const allowlists = await (runtimeContext.loadMCPAllowlists?.() ??
-    getMCPServersRegistry().resolveAllowlists({
-      userId,
-      role: runtimeContext.user?.role,
-    }));
-  if (
-    runtimeConfig.url &&
-    !(await isMCPDomainAllowed(
-      runtimeConfig,
-      allowlists.allowedDomains,
-      allowlists.allowedAddresses,
-    ))
-  ) {
-    return false;
-  }
-  return MCPTokenStorage.hasStoredAuthorization({
-    userId,
-    serverName,
-    findToken,
-    validateClientBinding: (clientInfo, storedMetadata) =>
-      MCPOAuthHandler.assertStoredClientBinding(
-        serverName,
-        runtimeConfig.url,
-        clientInfo,
-        storedMetadata,
-        runtimeConfig.oauth,
-      ),
-  });
-}
+const hasStoredMCPAuthorization = (userId, serverName, config, runtimeContext = {}) =>
+  hasDurableMCPAuthorization(userId, serverName, config, runtimeContext, authorizationDeps);
 
 async function getMCPUserConfigurationState(serverName, config, runtimeContext = {}) {
   if (!hasCustomUserVars(config)) {
@@ -1532,7 +1454,7 @@ function getServerConnectionStatus(
       isReconnecting: (id, name) => getOAuthReconnectionManager().isReconnecting(id, name),
       getOAuthFlowStatus: checkOAuthFlowStatus,
       hasAuthorization: (id, name, options) =>
-        hasDurableMCPAuthorization(id, name, options, runtimeContext),
+        readDurableMCPAuthorization(id, name, options, runtimeContext, authorizationDeps),
     },
   );
 }
@@ -1550,9 +1472,11 @@ module.exports = {
   resolveCollisionAuditNames,
   resolveMcpConfigNames,
   resolveAllMcpConfigs,
+  resolveMcpConfigSnapshot,
   getAccessibleMCPServers,
   createOAuthStart,
   checkOAuthFlowStatus,
   getServerConnectionStatus,
+  hasDurableMCPAuthorization: hasStoredMCPAuthorization,
   createUnavailableToolStub,
 };

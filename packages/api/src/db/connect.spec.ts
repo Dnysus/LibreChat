@@ -1,5 +1,7 @@
+import { Mongoose } from 'mongoose';
 import { EventEmitter } from 'events';
 import { logger } from '@librechat/data-schemas';
+import { MongoMemoryServer } from 'mongodb-memory-server';
 import type { MongoConnectionCache, MongoConnectionLike, MongooseLike } from './connect';
 import {
   DEFAULT_MAX_IDLE_TIME_MS,
@@ -148,11 +150,100 @@ describe('createMongoConnector', () => {
     jest.spyOn(logger, 'error').mockImplementation(() => logger);
   });
 
+  test('prepares collections before secondaryPreferred transactions unless explicitly disabled', async () => {
+    const server = await MongoMemoryServer.create();
+    const mongoose = new Mongoose();
+    try {
+      mongoose.model('ChannelReply', new mongoose.Schema({ conversationId: String }));
+      const connect = (db: string, env: NodeJS.ProcessEnv) =>
+        createMongoConnector({
+          mongoose,
+          uri: `${server.getUri(db)}?readPreference=secondaryPreferred`,
+          env,
+        })();
+
+      const managed = await connect('managed', {});
+      expect(await managed.listCollections()).toContainEqual(
+        expect.objectContaining({ name: 'channelreplies' }),
+      );
+      await mongoose.disconnect();
+      const manual = await connect('manual', { MONGO_AUTO_CREATE: 'false' });
+      expect(await manual.listCollections()).toEqual([]);
+    } finally {
+      await mongoose.disconnect();
+      await server.stop();
+    }
+  });
+
+  test.each([
+    ['mongodb://host/db?useUnifiedTopology=true', 'mongodb://host/db'],
+    [
+      'mongodb://host/db?useNewUrlParser=0&retryWrites=false',
+      'mongodb://host/db?retryWrites=false',
+    ],
+    ['mongodb://host?useNewUrlParser=false&USEUNIFIEDTOPOLOGY=', 'mongodb://host'],
+    [
+      'mongodb+srv://cluster/?tls=true&%75seNewUrlParser&appName=a%20b&useNewUrlParser=other',
+      'mongodb+srv://cluster/?tls=true&appName=a%20b',
+    ],
+    [
+      'mongodb://user:p%3F&useNewUrlParser=x@a:1,b:2/db?useUnifiedTopology=x&maxIdleTimeMS=123',
+      'mongodb://user:p%3F&useNewUrlParser=x@a:1,b:2/db?maxIdleTimeMS=123',
+    ],
+    [
+      'mongodb://user:p?useNewUrlParser=x&y@host/db?useUnifiedTopology=1&maxIdleTimeMS=0',
+      'mongodb://user:p?useNewUrlParser=x&y@host/db?maxIdleTimeMS=0',
+    ],
+    [
+      'mongodb://host/db?appName=a;useNewUrlParser=b&useUnifiedTopology=%ZZ&other=%ZZ#part',
+      'mongodb://host/db?appName=a;useNewUrlParser=b&other=%ZZ#part',
+    ],
+    [
+      'mongodb://host/db?useNew\tUrlParser=x&%09useNewUrlParser=y',
+      'mongodb://host/db?%09useNewUrlParser=y',
+    ],
+    ['mongodb://host/db?useUnifiedTopology ', 'mongodb://host/db'],
+    ['mongodb://host/?&useNewUrlParser=true&&', 'mongodb://host/'],
+    ['mongodb://user:p?useUnifiedTopology=x@host/db', undefined],
+    [
+      'mongodb://host/db?appName=useUnifiedTopology&%2575seNewUrlParser=x#?useNewUrlParser',
+      undefined,
+    ],
+    ['mongodb://host/db', undefined],
+  ])('passes only current MongoDB options to the driver (case %#)', async (uri, cleaned) => {
+    const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const { mongoose, connect } = createFakeMongoose();
+    await createMongoConnector({ mongoose, uri, env: {} })();
+    if (cleaned) {
+      expect(warning).toHaveBeenCalledWith(
+        'MongoDB ignores useNewUrlParser and useUnifiedTopology. Remove them from MONGO_URI.',
+      );
+    } else {
+      expect(warning).not.toHaveBeenCalled();
+    }
+    const options = cleaned?.includes('maxIdleTimeMS')
+      ? { bufferCommands: false }
+      : expect.anything();
+    expect(connect).toHaveBeenCalledWith(cleaned ?? uri, options);
+  });
+
   test('throws eagerly when MONGO_URI is missing', () => {
     const { mongoose } = createFakeMongoose();
     expect(() => createMongoConnector({ mongoose, uri: undefined })).toThrow(
       'Please define the MONGO_URI environment variable',
     );
+  });
+
+  test('has commands reported only where the caller asks for it', async () => {
+    const uri = 'mongodb://127.0.0.1:27017/test';
+    const connected = async (extra?: { monitorCommands: boolean }) => {
+      const { mongoose, connect } = createFakeMongoose();
+      await createMongoConnector({ mongoose, uri, env: {}, cacheHost: {} })(extra);
+      return connect;
+    };
+    const reported = expect.objectContaining({ monitorCommands: true });
+    expect(await connected({ monitorCommands: true })).toHaveBeenCalledWith(uri, reported);
+    expect(await connected()).not.toHaveBeenCalledWith(uri, reported);
   });
 
   test('returns mongoose.connection and reuses cached connection while readyState is 1', async () => {

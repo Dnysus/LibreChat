@@ -44,6 +44,7 @@ const {
   cachePreparedCodeOutputBuffer,
   normalizeArtifactDeliveryFailure,
   processCodeOutput: processCodeOutputWithDeps,
+  createOwnedFileWriter,
   resolveDownloadPath,
 } = require('@librechat/api');
 const {
@@ -57,12 +58,19 @@ const {
   getEndpointFileConfig,
 } = require('librechat-data-provider');
 const { filterFilesByAgentAccess } = require('~/server/services/Files/permissions');
-const { getFiles, updateFile, claimCodeFile, commitCodeFile } = require('~/models');
+const {
+  getFiles,
+  updateFile,
+  deleteFile,
+  claimCodeFile,
+  commitCodeFile,
+  isAgentTriggerPrincipalActive,
+} = require('~/models');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { getFileStorage } = require('~/server/services/Files/operations');
 const { convertImage } = require('~/server/services/Files/images/convert');
-const { getRetentionExpiry } = require('~/server/services/Files/retention');
 const { determineFileType } = require('~/server/utils');
+const { uploadRegistry } = require('./uploads');
 
 const axios = createAxiosInstance();
 
@@ -461,16 +469,22 @@ const runPreviewFinalize = ({ finalize, fileId, previewRevision, onResolved }) =
     });
 };
 
+/** The code runner's direct call is no run, so account deletion does not wait for it. */
+const claimOwnedCodeFile = createOwnedFileWriter({
+  createFile: claimCodeFile,
+  isOwnerActive: isAgentTriggerPrincipalActive,
+  removeRecord: deleteFile,
+});
+
 const processCodeOutput = (params) =>
   processCodeOutputWithDeps(params, {
     getCodeOutputFileSettings,
     downloadCodeOutputBuffer,
     createDownloadFallback,
-    getRetentionExpiry,
     convertImage,
     getStrategyFunctions,
     determineFileType,
-    claimCodeFile,
+    claimCodeFile: claimOwnedCodeFile,
     commitCodeFile,
     fileStorage: getFileStorage(),
     finalizePreview,
@@ -723,7 +737,7 @@ const primeFiles = async (options) => {
              * skill-cache-miss reupload would land in the user bucket
              * and never re-shareable cross-user. */
             const uploaded = await withCodeApiUploadRecovery({
-              registry: req.app?.locals?.codeApiUploadRegistry,
+              registry: uploadRegistry,
               scope: uploadOptions.scope,
               concurrency: uploadOptions.concurrency,
               label: `re-uploading file ${file.file_id} to the code environment`,

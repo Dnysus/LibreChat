@@ -209,7 +209,6 @@ describe('generated-file snapshots in the code environment', () => {
 
   const req = {
     user: { id: USER, role: 'USER' },
-    app: { locals: { codeApiUploadRegistry: createCodeApiUploadRegistry() } },
     config: { endpoints: { agents: { codeApiMaxRetryWaitMs: 5000 } } },
   } as unknown as ServerRequest & { user: IUser };
   const appConfig = {
@@ -221,6 +220,7 @@ describe('generated-file snapshots in the code environment', () => {
   } as AppConfig;
 
   const service = createProvisionService({
+    uploadRegistry: createCodeApiUploadRegistry(),
     getStrategyFunctions: (source) =>
       source === FileSources.execute_code
         ? {
@@ -634,11 +634,13 @@ describe('generated-file snapshots in the code environment', () => {
     const limited = await turn();
     expect(limited.uploads.map(({ status }) => status)).toEqual([429]);
     expect(limited.error).toMatchObject({
-      name: 'CodeApiRateLimitError',
       code: 'CODE_API_RATE_LIMITED',
-      retryAfterMs: 219_000,
-      message:
-        'Code API rate limit reached while uploading 30 file(s) to the code environment (retry in 219s).',
+      cause: {
+        name: 'CodeApiRateLimitError',
+        retryAfterMs: 219_000,
+        message:
+          'Code API rate limit reached while uploading 30 file(s) to the code environment (retry in 219s).',
+      },
     });
     expect(limited.error).not.toBeInstanceOf(FileProvisionOutcomeUnknownError);
     expect(

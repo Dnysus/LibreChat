@@ -7,6 +7,7 @@ import { CopyButton } from '@librechat/chat/components';
 import { useSetRecoilState, useResetRecoilState } from 'recoil';
 import { Code, PanelRight, PictureInPicture2, Play, RefreshCw, X } from 'lucide-react';
 import {
+  DIALOG_SCRIM_CLASS,
   Radio,
   Button,
   Spinner,
@@ -45,6 +46,15 @@ import ArtifactTabs from './ArtifactTabs';
 import { cn, logger } from '~/utils';
 import store from '~/store';
 import './sheet.css';
+
+/** Bottom-sheet edge framing: theme surface radius on top, theme dialog stroke and
+ *  high-contrast top edge, with no outer padding or bottom rounding. */
+const SHEET_DOCKED_CLASSES =
+  'rounded-t-theme-surface border-t-(length:--theme-dialog-stroke) border-border-light shadow-lg high-contrast:border-t high-contrast:border-solid high-contrast:border-border-medium high-contrast:shadow-none';
+
+/** Flush at full height until the user drags the sheet away from the top edge. */
+const SHEET_FULL_HEIGHT_CLASSES =
+  'rounded-none data-[dragging]:rounded-t-theme-surface data-[dragging]:border-t-(length:--theme-dialog-stroke) data-[dragging]:border-border-light data-[dragging]:shadow-lg high-contrast:data-[dragging]:border-t high-contrast:data-[dragging]:border-solid high-contrast:data-[dragging]:border-border-medium high-contrast:data-[dragging]:shadow-none';
 
 export default function Artifacts() {
   const localize = useLocalize();
@@ -529,13 +539,13 @@ export default function Artifacts() {
           (!isMobile || isFullscreen) && 'bg-surface-primary',
         )}
       >
-        {/* Mobile backdrop with capped static blur and opacity-only fade */}
         {isMobile && (
           <div
             ref={backdropRef}
             data-artifact-backdrop=""
             className={cn(
-              'bg-surface-overlay fixed inset-0 z-[99] backdrop-blur-xs motion-reduce:transition-none',
+              DIALOG_SCRIM_CLASS,
+              'fixed inset-0 z-[99] motion-reduce:transition-none',
               isVisible && !isClosing
                 ? 'opacity-(--backdrop-opacity) duration-200'
                 : 'pointer-events-none opacity-0 duration-150',
@@ -562,10 +572,15 @@ export default function Artifacts() {
             'bg-surface-primary text-text-primary flex w-full flex-col text-xl motion-reduce:transition-none',
             isMobile
               ? cn(
-                  'fixed z-[100] shadow-[0_-10px_60px_rgba(0,0,0,0.35)]',
+                  'group fixed z-[100] overflow-hidden',
                   isFullscreen
                     ? 'inset-0 rounded-none'
-                    : 'inset-x-0 bottom-0 overflow-hidden rounded-t-[20px]',
+                    : cn(
+                        'inset-x-0 bottom-0',
+                        height >= MAX_SHEET_HEIGHT
+                          ? SHEET_FULL_HEIGHT_CLASSES
+                          : SHEET_DOCKED_CLASSES,
+                      ),
                   isVisible && !isClosing
                     ? 'translate-y-0 opacity-100'
                     : 'translate-y-full opacity-0',
@@ -583,6 +598,8 @@ export default function Artifacts() {
           {isMobile && !isFullscreen && (
             <div
               ref={handleRef}
+              data-artifact-sheet-handle=""
+              data-full-height={height >= MAX_SHEET_HEIGHT ? '' : undefined}
               role="separator"
               tabIndex={0}
               aria-label={localize('com_ui_resize_artifact_panel')}
@@ -590,7 +607,12 @@ export default function Artifacts() {
               aria-valuemin={MIN_SHEET_HEIGHT}
               aria-valuemax={MAX_SHEET_HEIGHT}
               aria-valuenow={Math.round(height)}
-              className="bg-surface-primary-alt focus-visible:ring-focus-subtle flex shrink-0 cursor-grab touch-none items-center justify-center py-2.5 focus-visible:ring-2 focus-visible:outline-hidden focus-visible:ring-inset active:cursor-grabbing"
+              className={cn(
+                'bg-surface-primary-alt focus-visible:ring-focus-subtle flex shrink-0 cursor-grab touch-none items-center justify-center py-2.5 focus-visible:ring-2 focus-visible:outline-hidden focus-visible:ring-inset active:cursor-grabbing',
+                height >= MAX_SHEET_HEIGHT
+                  ? 'group-data-[dragging]:rounded-t-theme-surface rounded-none'
+                  : 'rounded-t-theme-surface',
+              )}
               {...handleHandlers}
               onKeyDown={handleDragKeyDown}
             >
@@ -601,8 +623,11 @@ export default function Artifacts() {
           {/* Header */}
           <div
             ref={headerRef}
+            data-artifact-sheet-header={isMobile ? '' : undefined}
+            data-fullscreen={isMobile && isFullscreen ? '' : undefined}
             className={cn(
-              'border-border-light bg-surface-primary-alt flex h-[3.25rem] shrink-0 items-center justify-between gap-2 border-b p-2',
+              'border-border-light bg-surface-primary-alt flex shrink-0 items-center justify-between gap-2 border-b p-2',
+              isMobile && isFullscreen ? 'min-h-[3.25rem]' : 'h-[3.25rem]',
               isMobile ? 'justify-center' : 'overflow-hidden',
               isMobile && !isFullscreen && 'touch-none',
             )}
@@ -760,6 +785,7 @@ export default function Artifacts() {
           {isMobile && (
             <div
               ref={footerRef}
+              data-artifact-sheet-footer=""
               className={cn(
                 'border-border-light bg-surface-primary-alt shrink-0 border-t p-2',
                 isClosing && 'pointer-events-none',

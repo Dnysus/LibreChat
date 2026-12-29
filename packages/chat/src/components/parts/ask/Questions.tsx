@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef } from 'react';
-import { cn, Input, Button, useLocalize } from '@librechat/client';
 import { TriangleAlert, MessageCircleQuestion } from 'lucide-react';
+import { cn, TextareaAutosize, Button, useLocalize } from '@librechat/client';
 import type { Agents } from 'librechat-data-provider';
 import type { KeyboardEvent, ReactNode } from 'react';
 import type { AskAnswerSubmit } from '../../../react/parts/ask';
@@ -8,6 +8,8 @@ import { isCancelKey, isReboundSubmitChord, splitOtherOption } from '../../../co
 import useArrivalFocus, { isFocusIdle } from '../../../react/parts/arrival';
 import { useOptionalChatSurface } from '../../../react/subagents/surface';
 import useAskQuestionsForm from '../../../react/parts/questionsForm';
+import { getSubmitFailure } from '../../../react/parts/ask';
+import { localizeQuestion } from './remote';
 import { NAV_CLEARANCE } from '../rows';
 import AutoHeight from '../AutoHeight';
 import AskOptions from '../AskOptions';
@@ -48,12 +50,13 @@ export default function AskUserQuestions({
   const localize = useLocalize();
   const promptId = useId();
   const form = useAskQuestionsForm(actionId, questions, submitAskAnswer);
+  const failure = getSubmitFailure(form.status, 'com_ui_ask_answer_error');
   const composerBindings = useOptionalChatSurface()?.composerBindings;
   const { goToStep, selectOption } = form;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const stepRef = useRef<HTMLFieldSetElement>(null);
-  const answerRef = useRef<HTMLInputElement>(null);
+  const answerRef = useRef<HTMLTextAreaElement>(null);
   /** Set only when a choice click or an Enter is about to swap the step out
    *  from under focus, which would otherwise drop focus to <body> mid-batch. */
   const refocusRef = useRef(false);
@@ -109,6 +112,11 @@ export default function AskUserQuestions({
         (firstOption ? step.querySelector<HTMLElement>('button:not(:disabled)') : null) ??
         (answerRef.current?.disabled === false ? answerRef.current : null) ??
         step;
+      /* A step mounts its field with the text already in it, which leaves a textarea's caret
+         before that text. */
+      if (target instanceof HTMLTextAreaElement) {
+        target.setSelectionRange(target.value.length, target.value.length);
+      }
       target.focus(options);
     },
     [],
@@ -194,7 +202,7 @@ export default function AskUserQuestions({
     firstUnanswered >= 0 &&
     firstUnanswered !== activeIndex;
 
-  const question = questions[activeIndex];
+  const question = localizeQuestion(questions[activeIndex], localize);
   const { choices, otherLabel } = splitOtherOption(question.options);
   const selected = Object.prototype.hasOwnProperty.call(form.state.selected, question.id)
     ? form.state.selected[question.id]
@@ -289,11 +297,16 @@ export default function AskUserQuestions({
               {question.header != null && question.header !== '' && (
                 <p className="mb-1 text-xs font-medium">{question.header}</p>
               )}
-              <p id={promptId} className="text-text-primary text-sm font-medium wrap-anywhere">
+              <p
+                id={promptId}
+                className="text-text-primary text-sm font-medium wrap-anywhere whitespace-pre-wrap"
+              >
                 {question.question}
               </p>
               {question.description != null && question.description.length > 0 && (
-                <p className="mt-0.5 text-sm wrap-anywhere">{question.description}</p>
+                <p className="mt-0.5 text-sm wrap-anywhere whitespace-pre-wrap">
+                  {question.description}
+                </p>
               )}
             </div>
           </div>
@@ -350,7 +363,7 @@ export default function AskUserQuestions({
             ref={stepRef}
             tabIndex={-1}
             aria-labelledby={promptId}
-            className="flex flex-col gap-2 pt-3 outline-hidden"
+            className="flex flex-col gap-2.5 pt-3 outline-hidden"
           >
             {choices.length > 0 && (
               <AskOptions
@@ -366,22 +379,19 @@ export default function AskUserQuestions({
                 className="flex flex-col"
               />
             )}
-            <Input
+            <TextareaAutosize
               ref={answerRef}
-              variant="tray"
+              focusOutline="hidden"
               value={text}
               disabled={form.locked}
               onChange={(event) => form.setText(question, event.target.value)}
               onKeyDown={(event) => {
-                /* The composer popover sits inside the chat form, where Enter in a
-                   single-line field would submit the composer draft instead.
-                   Enter (or Ctrl/Cmd+Enter) confirms this answer: the next step,
+                /* Enter (or Ctrl/Cmd+Enter) confirms this answer: the next step,
                    or the batch, and so does a submit shortcut rebound off Enter.
-                   Shift+Enter and Alt+Enter never submit, as in the
-                   composer, and neither does a held Enter repeating into the next
-                   step; those are still kept from submitting the form. An Enter
-                   that confirms an IME composition is left alone, with the same
-                   Safari fallback as the composer. */
+                   Shift+Enter is left to the field, which makes a new line of it.
+                   Alt+Enter, a held Enter repeating into the next step, and the
+                   Enter that confirms an IME composition (with the same Safari
+                   fallback as the composer) neither confirm nor make a line. */
                 const composing =
                   event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
                 if (
@@ -395,27 +405,29 @@ export default function AskUserQuestions({
                   }
                   return;
                 }
-                if (event.key !== 'Enter' || composing) {
+                if (event.key !== 'Enter' || event.shiftKey) {
                   return;
                 }
                 event.preventDefault();
-                if (event.repeat || event.shiftKey || event.altKey) {
+                if (composing || event.repeat || event.altKey) {
                   return;
                 }
                 confirmStep();
               }}
+              minRows={2}
+              maxRows={12}
               placeholder={otherLabel ?? localize('com_ui_your_answer')}
+              variant="filled"
+              className="w-full resize-none"
               aria-label={`${question.question} ${localize('com_ui_your_answer')}`}
             />
           </fieldset>
         </div>
         <div className="shrink-0 px-3">
-          {(form.status === 'error' || form.status === 'expired') && (
+          {failure && (
             <div className="text-text-warning flex items-center gap-1.5 pt-2 text-xs">
               <TriangleAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
-              {form.status === 'expired'
-                ? localize('com_ui_approval_expired')
-                : localize('com_ui_ask_answer_error')}
+              {localize(failure)}
             </div>
           )}
           {showRemaining && (
@@ -438,7 +450,7 @@ export default function AskUserQuestions({
       </AutoHeight>
       <div
         className={cn(
-          'flex shrink-0 items-center gap-2 p-3',
+          'flex shrink-0 items-center gap-2 px-3 pt-2.5 pb-3',
           NAV_CLEARANCE.pad,
           stepped ? 'justify-between' : 'justify-end',
         )}

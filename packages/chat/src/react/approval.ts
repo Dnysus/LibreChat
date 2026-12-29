@@ -2,7 +2,13 @@ import { createElement, createContext, useContext } from 'react';
 import { atomFamily } from 'jotai/utils';
 import { atom, useAtomValue } from 'jotai';
 import { Constants } from 'librechat-data-provider';
-import type { Agents, CodeApprovalMode, TEphemeralAgent, TMessage } from 'librechat-data-provider';
+import type {
+  Agents,
+  TMessage,
+  ToolInputAnswer,
+  TEphemeralAgent,
+  CodeApprovalMode,
+} from 'librechat-data-provider';
 import type { Atom, WritableAtom } from 'jotai';
 import type { ReactNode } from 'react';
 import type { Family } from './steer/family';
@@ -25,7 +31,11 @@ export const approvalPanelOpenFamily: Family<boolean> = atomFamily((_conversatio
 );
 
 /** A mode the reader picked for a conversation, compared by identity. */
-export type ApprovalPick = { conversationId: string; mode: CodeApprovalMode };
+export type ApprovalPick = {
+  conversationId: string;
+  mode: CodeApprovalMode;
+  generationCreatedAt?: number;
+};
 
 /** What this view knows about the mode of a run it attached to, or its reader's own pick since.
  *  `savedAt` is absent while the pick's save is in flight. */
@@ -79,6 +89,7 @@ export const attachRunApprovalAtom: WritableAtom<
   const missed =
     current != null &&
     'pick' in current &&
+    (current.pick.generationCreatedAt == null || createdAt <= current.pick.generationCreatedAt) &&
     (askedAt == null || current.savedAt == null || askedAt <= current.savedAt);
   if (missed) return;
   set(entry, mode == null ? null : { createdAt, mode });
@@ -150,6 +161,14 @@ export interface ApprovalResumeHost {
       actionId: string;
       answer?: string;
       answers?: Record<string, string>;
+    },
+    callbacks: ApprovalResumeCallbacks,
+  ) => void;
+  /** Answers what tools asked, by waiting call. Without it, such a question cannot be answered. */
+  submitToolInputs?: (
+    body: ApprovalResumeFields & {
+      actionId: string;
+      inputs: Record<string, ToolInputAnswer>;
     },
     callbacks: ApprovalResumeCallbacks,
   ) => void;

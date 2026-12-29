@@ -47,10 +47,14 @@ jest.mock('~/server/services/Config', () => ({
   getAppConfig: jest.fn().mockResolvedValue({}),
 }));
 jest.mock('@librechat/api', () => ({
+  isEnabled: jest.requireActual('@librechat/api').isEnabled,
   createSamlRelayBinding: jest.requireActual('@librechat/api').createSamlRelayBinding,
   withSamlRequestCorrelation: jest.requireActual('@librechat/api').withSamlRequestCorrelation,
   createSamlRequestStore: () => ({ cacheProvider: {}, accept: mockAccept }),
+  samlProfile: jest.requireActual('@librechat/api').samlProfile,
   findSamlUser: jest.requireActual('@librechat/api').findSamlUser,
+  deleteReplacedAvatar: jest.fn(),
+  saveIdentityProviderAvatar: jest.requireActual('@librechat/api').saveIdentityProviderAvatar,
   provisionSamlUser: jest.requireActual('@librechat/api').provisionSamlUser,
   isEmailDomainAllowed: jest.fn(() => true),
   getBalanceConfig: jest.fn(() => ({
@@ -72,7 +76,7 @@ jest.mock('@librechat/api', () => ({
   }),
   resolveAppConfigForUser: jest.fn(async (_getAppConfig, _user) => ({})),
   resolvePreAuthAppConfig: jest.requireActual('@librechat/api').resolvePreAuthAppConfig,
-  resolveSamlSubject: jest.fn((profile) => ({ nameID: profile.nameID })),
+  resolveSamlSubject: jest.fn(jest.requireActual('@librechat/api').resolveSamlSubject),
   TRANSIENT_SAML_NAME_ID_FORMAT: 'urn:oasis:names:tc:SAML:2.0:nameid-format:transient',
 }));
 jest.mock('~/server/services/Config/EndpointService', () => ({
@@ -92,6 +96,7 @@ jest.mock('~/config/paths', () => ({
 
 const fs = require('fs');
 const path = require('path');
+const { inflateRawSync } = require('zlib');
 const fetch = require('node-fetch');
 const { Strategy: SamlStrategy } = require('@node-saml/passport-saml');
 const { FileSources } = require('librechat-data-provider');
@@ -279,18 +284,20 @@ describe('setupSaml', () => {
       claimSamlIdentity,
     } = require('~/models');
     findUser.mockResolvedValue(null);
-    createUserIfAbsent.mockImplementation(async (userData) => ({
-      ok: true,
-      value: { _id: 'mock-user-id', ...userData },
-    }));
-    updateUser.mockImplementation(async (id, userData) => ({
-      _id: id,
-      ...userData,
-    }));
+    let stored = {};
+    createUserIfAbsent.mockImplementation(async (userData) => {
+      stored = { _id: 'mock-user-id', ...userData };
+      return { ok: true, value: { ...stored } };
+    });
+    updateUser.mockImplementation(async (id, userData) => {
+      stored = { ...stored, _id: id, ...userData };
+      return { ...stored };
+    });
     claimSamlIdentity.mockImplementation(async (id, samlId, userData) => {
       const result = findUser.mock.results[findUser.mock.results.length - 1];
       const existingUser = result ? await result.value : {};
-      return { ...existingUser, _id: id, ...userData, samlId };
+      stored = { ...existingUser, _id: id, ...userData, samlId };
+      return { ...stored };
     });
 
     const cert = `
@@ -330,10 +337,68 @@ u7wlOSk+oFzDIO/UILIA
     delete process.env.SAML_NAME_CLAIM;
     delete process.env.SAML_NAME_ID_FORMAT;
     delete process.env.SAML_IDP_ISSUER;
+    delete process.env.SAML_DISABLE_REQUESTED_AUTHN_CONTEXT;
 
     resizeAvatar.mockResolvedValue(Buffer.from('safe avatar'));
 
     await setupSaml();
+  });
+
+  it('returns a regular sign-in failure for a new user without email', async () => {
+    const { user } = await validate({ nameID: 'new-person' });
+    expect(user).toBe(false);
+    expect(require('~/models').createUserIfAbsent).not.toHaveBeenCalled();
+  });
+
+  it.each([{ email: undefined }, { email: ['a@example.com', 'b@example.com'] }])(
+    'continues a bound account by NameID without a unique email: %p',
+    async ({ email }) => {
+      require('@librechat/api').isEmailDomainAllowed.mockImplementation(
+        jest.requireActual('@librechat/api').isEmailDomainAllowed,
+      );
+      findUser.mockResolvedValue({
+        _id: 'owner',
+        provider: 'saml',
+        samlId: 'one',
+        email: 'one@example.com',
+      });
+      const { user } = await validate({ nameID: 'one', username: 'login', email });
+      expect(user).toMatchObject({ _id: 'owner', email: 'one@example.com' });
+    },
+  );
+
+  it('requires a current email claim when a domain allowlist is configured', async () => {
+    require('@librechat/api').isEmailDomainAllowed.mockImplementation(
+      jest.requireActual('@librechat/api').isEmailDomainAllowed,
+    );
+    getAppConfig.mockResolvedValue({ registration: { allowedDomains: ['example.com'] } });
+    findUser.mockResolvedValue({
+      _id: 'owner',
+      provider: 'saml',
+      samlId: 'one',
+      email: 'one@example.com',
+    });
+    const { user, details } = await validate({ nameID: 'one' });
+    expect(user).toBe(false);
+    expect(details.message).toBe('Email domain not allowed');
+  });
+
+  it.each([1, 2])(
+    'uses one distinct address and scalar names from list claims (%i entries)',
+    async (count) => {
+      const { user } = await validate({
+        nameID: 'one',
+        email: Array(count).fill('one@example.com'),
+        given_name: ['Ana', 'Lee'],
+        username: ['a', 'lee'],
+      });
+      expect(user).toMatchObject({ email: 'one@example.com', name: 'Ana Lee', username: 'a_lee' });
+    },
+  );
+
+  it('refuses ambiguous addresses', async () => {
+    const { user } = await validate({ nameID: 'one', email: ['a@example.com', 'b@example.com'] });
+    expect(user).toBe(false);
   });
 
   it('requires correlation before looking up a user', async () => {
@@ -629,18 +694,21 @@ u7wlOSk+oFzDIO/UILIA
     });
   });
 
-  it.each([undefined, '', '   '])('should reject an invalid NameID value: %p', async (nameID) => {
-    const { findUser, claimSamlIdentity } = require('~/models');
-    const { resolveSamlSubject } = require('@librechat/api');
-    resolveSamlSubject.mockReturnValueOnce({ error: 'missing_name_id' });
+  it.each([undefined, '', '   ', [['one']]])(
+    'should reject an invalid NameID value: %p',
+    async (nameID) => {
+      const { findUser, claimSamlIdentity } = require('~/models');
 
-    const result = await validate({ ...baseProfile, nameID });
+      const result = await validate({ ...baseProfile, nameID });
 
-    expect(result.user).toBe(false);
-    expect(result.details.message).toBe(require('librechat-data-provider').ErrorTypes.AUTH_FAILED);
-    expect(findUser).not.toHaveBeenCalled();
-    expect(claimSamlIdentity).not.toHaveBeenCalled();
-  });
+      expect(result.user).toBe(false);
+      expect(result.details.message).toBe(
+        require('librechat-data-provider').ErrorTypes.AUTH_FAILED,
+      );
+      expect(findUser).not.toHaveBeenCalled();
+      expect(claimSamlIdentity).not.toHaveBeenCalled();
+    },
+  );
 
   it('should reject a transient NameID', async () => {
     const { findUser } = require('~/models');
@@ -754,6 +822,39 @@ u7wlOSk+oFzDIO/UILIA
     expect(user.avatar).toBe('/fake/path/to/avatar.png');
   });
 
+  it('keeps stored fields that change while the avatar is processed', async () => {
+    const { findUser, updateProviderUser: updateUser, claimSamlIdentity } = require('~/models');
+    let stored = {
+      _id: 'existing-user-id',
+      provider: 'saml',
+      samlId: baseProfile.nameID,
+      email: baseProfile.email,
+      role: 'ADMIN',
+      twoFactorEnabled: false,
+    };
+    findUser.mockImplementation(async () => ({ ...stored }));
+    claimSamlIdentity.mockImplementation(async () => ({ ...stored }));
+    resizeAvatar.mockImplementationOnce(async () => {
+      stored = { ...stored, role: 'USER', twoFactorEnabled: true };
+      return Buffer.from('safe avatar');
+    });
+    updateUser.mockImplementation(async (_id, data) => {
+      stored = { ...stored, ...data };
+      return { ...stored };
+    });
+
+    const { user } = await validate({ ...baseProfile });
+
+    expect(stored).toEqual(
+      expect.objectContaining({
+        avatar: '/fake/path/to/avatar.png',
+        role: 'USER',
+        twoFactorEnabled: true,
+      }),
+    );
+    expect(user).toEqual(stored);
+  });
+
   it('continues login when shared avatar processing rejects the picture URL', async () => {
     const { getStrategyFunctions } = require('~/server/services/Files/strategies');
     const profile = { ...baseProfile };
@@ -764,6 +865,35 @@ u7wlOSk+oFzDIO/UILIA
     expect(user).toBeTruthy();
     expect(user.avatar).toBeUndefined();
     expect(getStrategyFunctions).not.toHaveBeenCalled();
+  });
+
+  it('continues login and keeps the existing avatar when saving the SAML avatar fails', async () => {
+    const { findUser, updateProviderUser: updateUser, claimSamlIdentity } = require('~/models');
+    const { getStrategyFunctions } = require('~/server/services/Files/strategies');
+    const previousAvatar = '/images/existing-saml/avatar-old.png';
+    const stored = {
+      _id: 'existing-saml',
+      samlId: baseProfile.nameID,
+      email: baseProfile.email,
+      username: 'samluser',
+      name: 'Saml User',
+      provider: 'saml',
+      avatar: previousAvatar,
+    };
+    findUser.mockResolvedValueOnce({ ...stored });
+    claimSamlIdentity.mockResolvedValueOnce({ ...stored });
+    getStrategyFunctions.mockReturnValueOnce({
+      saveBuffer: jest.fn().mockRejectedValue(new Error('Firebase returned no download URL')),
+    });
+
+    const { user } = await validate({ ...baseProfile });
+
+    expect(user).toBeTruthy();
+    expect(user.avatar).toBe(previousAvatar);
+    expect(updateUser).not.toHaveBeenCalledWith(
+      'existing-saml',
+      expect.objectContaining({ avatar: '' }),
+    );
   });
 
   it('uses the configured SAML picture claim for shared avatar processing', async () => {
@@ -800,6 +930,33 @@ u7wlOSk+oFzDIO/UILIA
       );
     }
   });
+
+  it.each([
+    [undefined, true],
+    ['false', true],
+    ['true', false],
+  ])(
+    'with SAML_DISABLE_REQUESTED_AUTHN_CONTEXT=%s, sign-in requests carry an authn context: %s',
+    async (value, requested) => {
+      if (value !== undefined) {
+        process.env.SAML_DISABLE_REQUESTED_AUTHN_CONTEXT = value;
+      }
+      await setupSaml();
+
+      const { SAML } = jest.requireActual('@node-saml/passport-saml');
+      const strategies = SamlStrategy.mock.calls.slice(-2);
+      expect(strategies).toHaveLength(2);
+      for (const [options] of strategies) {
+        const saml = new SAML({ ...options, cacheProvider: { saveAsync: async () => null } });
+        const url = new URL(await saml.getAuthorizeUrlAsync('', undefined, {}));
+        const request = inflateRawSync(
+          Buffer.from(url.searchParams.get('SAMLRequest'), 'base64'),
+        ).toString();
+        expect(request).toContain('AuthnRequest');
+        expect(request.includes('RequestedAuthnContext')).toBe(requested);
+      }
+    },
+  );
 
   it('should refuse to configure a transient NameID format', async () => {
     const { logger } = require('@librechat/data-schemas');

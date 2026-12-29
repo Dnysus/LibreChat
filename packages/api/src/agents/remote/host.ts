@@ -3,7 +3,9 @@ import type {
   AgentExecutionEnrollmentDeps,
   ResumedAgentExecutionIdentity,
 } from './lifecycle';
-import type { AgentRunBalance, AgentRunBalanceParams } from '../balance';
+import type { BalanceReservation } from '~/middleware/checkBalance';
+import type { ResponseStatus } from '../responses/types';
+import type { AgentRunAdmission } from '../balance';
 import type { AgentRunEnvelope } from '../envelope';
 import type { KeyRunRecord } from '../keyRuns';
 import { enrollAgentExecution, enrollResumedAgentExecution } from './lifecycle';
@@ -20,6 +22,9 @@ export interface ExecuteAgentRunParams<Result> {
   runId: string;
   conversationId: string;
   clientRequestId?: string;
+  /** Says from the start that the answer is stored in the conversation. A turn that stores its
+   *  question early says so then, through `announceChat`. */
+  writesChat?: boolean;
   retainTerminalPersistence?: true;
   captureTerminalOutcome?: true;
   /** Server-validated journal identity only; never copied from an API request body. */
@@ -30,22 +35,29 @@ export interface ExecuteAgentRunParams<Result> {
   onEnrolled?: (execution: AgentExecutionEnrollment) => void | Promise<void>;
   execute: (execution: AgentExecutionEnrollment, scope: AgentRunScope) => Promise<Result>;
   /** Admits the run against its owner's balance when the run asks, through `scope`. */
-  balance?: Pick<AgentRunBalance, 'admit'>;
+  balance?: {
+    admit: (params: AgentRunAdmission) => Promise<BalanceReservation | undefined>;
+    /** Takes over what the decision that resumed this run holds for it, if anything. */
+    takeDecision?: () => Promise<BalanceReservation | undefined>;
+  };
   handleExecutionError?: (error: unknown, signal?: AbortSignal) => Result | Promise<Result>;
   beforeSettle?: (
     execution: AgentExecutionEnrollment,
     executionError: unknown,
   ) => void | Promise<void>;
   onSettlementError?: (error: unknown) => void;
-  /** Publish terminal output only after provider drain and trailing writes are confirmed. */
+  /** Publish terminal output only after provider drain and trailing writes are confirmed.
+   *  A status it returns is how the stored reply ended, and the run is recorded as that. */
   afterSettle?: (
     execution: AgentExecutionEnrollment,
     executionError: unknown,
-  ) => void | Promise<void>;
+  ) => void | Promise<ResponseStatus | void>;
   /** A durable pause keeps its checkpoint; it is not a terminal journal outcome. */
   afterPause?: (execution: AgentExecutionEnrollment) => void | Promise<void>;
   /** The record of the run an API key started, opened once the provider may start. */
   record?: KeyRunRecord;
+  /** Frees what `onEnrolled` opened. Runs once, after settlement, however the run ended. */
+  release?: () => Promise<void>;
 }
 
 /** What a run asks of its host while it executes. */
@@ -55,10 +67,10 @@ export interface AgentRunScope {
    * agent and prompt. Refused with `AgentRunBalanceError`. The hold lasts until the run has
    * settled and its usage is recorded. Does nothing for a run given no balance.
    */
-  admitBalance(params: AgentRunBalanceParams): Promise<void>;
+  admitBalance(params: AgentRunAdmission): Promise<void>;
 }
 
-type HostedRun<Result> = Omit<ExecuteAgentRunParams<Result>, 'execute' | 'balance'> & {
+type HostedRun<Result> = Omit<ExecuteAgentRunParams<Result>, 'execute' | 'balance' | 'release'> & {
   execute: (execution: AgentExecutionEnrollment) => Promise<Result>;
 };
 
@@ -68,18 +80,25 @@ type HostedRun<Result> = Omit<ExecuteAgentRunParams<Result>, 'execute' | 'balanc
  * ingress adapters own transport validation and final rendering.
  */
 export function executeAgentRun<Result>(
-  { execute, balance, ...params }: ExecuteAgentRunParams<Result>,
+  { execute, balance, release, ...params }: ExecuteAgentRunParams<Result>,
   deps?: AgentExecutionEnrollmentDeps,
 ): Promise<Result> {
   // Released after the run settles, which waits for its usage to be recorded.
   return withBalanceReservations((holds) => {
+    let taken: BalanceReservation | undefined;
     const scope: AgentRunScope = {
       admitBalance: async (admission) => {
-        if (balance) await holds.track(balance.admit(admission));
+        if (balance && !taken) await holds.track(balance.admit(admission));
       },
     };
-    return hostAgentRun({ ...params, execute: (execution) => execute(execution, scope) }, deps);
-  });
+    const run = async (execution: AgentExecutionEnrollment): Promise<Result> => {
+      // Only the delivery that started the provider gets here, so one that lost that race leaves
+      // the hold alone. Taken before anything else, so a run that fails early releases it too.
+      if (balance?.takeDecision) taken = await holds.track(balance.takeDecision());
+      return execute(execution, scope);
+    };
+    return hostAgentRun({ ...params, execute: run }, deps);
+  }).finally(release);
 }
 
 async function hostAgentRun<Result>(
@@ -88,6 +107,7 @@ async function hostAgentRun<Result>(
     runId,
     conversationId,
     clientRequestId,
+    writesChat,
     retainTerminalPersistence,
     captureTerminalOutcome,
     resume,
@@ -126,6 +146,7 @@ async function hostAgentRun<Result>(
         agentId,
         protocol: envelope.protocol,
         clientRequestId,
+        writesChat,
         retainTerminalPersistence,
         captureTerminalOutcome,
         isPrincipalActive,
@@ -166,6 +187,7 @@ async function hostAgentRun<Result>(
     // Settlement aborts the run's controller as it cleans up, so whether the run itself was
     // stopped is read first.
     const aborted = execution.signal.aborted;
+    let status: ResponseStatus | void = undefined;
     try {
       if (execution.ownsSettlement) await beforeSettle?.(execution, executionError);
     } catch (error) {
@@ -178,7 +200,7 @@ async function hostAgentRun<Result>(
       executionError ??= settled.persistenceError;
       if (execution.ownsSettlement) {
         if (execution.isPaused) await afterPause?.(execution);
-        else await afterSettle?.(execution, executionError);
+        else status = await afterSettle?.(execution, executionError);
       }
       if (settlementFailure != null) throw settlementFailure;
     } catch (error) {
@@ -189,7 +211,12 @@ async function hostAgentRun<Result>(
     } finally {
       // Settlement waited for the run's usage writes, so its spend is all counted.
       if (recorded && record) {
-        await record.end({ paused: execution.isPaused, aborted, error: executionError });
+        await record.end({
+          paused: execution.isPaused,
+          aborted,
+          error: executionError,
+          ...(status && { status }),
+        });
       }
     }
   }

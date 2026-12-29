@@ -358,6 +358,23 @@ describe('forkConversation', () => {
     ).toBe(true);
   });
 
+  test('does not copy pinned state when forking a pinned conversation', async () => {
+    getConvo.mockResolvedValue({
+      ...mockConversation,
+      pinned: true,
+    });
+
+    const result = await forkConversation({
+      originalConvoId: 'abc123',
+      targetMessageId: '3',
+      requestUserId: 'user1',
+      option: ForkOptions.DIRECT_PATH,
+    });
+
+    expect(result.conversation).not.toHaveProperty('pinned');
+    expect(bulkSaveConvos.mock.calls[0][0][0]).not.toHaveProperty('pinned');
+  });
+
   test('does not carry the source messages trace sampling onto their copies', async () => {
     getMessages.mockResolvedValue([
       {
@@ -633,6 +650,67 @@ describe('forkConversation', () => {
   });
 });
 
+describe('forking a history with a message whose parent is missing', () => {
+  const row = (messageId, parentMessageId) => ({
+    messageId,
+    parentMessageId,
+    text: messageId,
+    createdAt: '2021-01-01',
+  });
+  const rooted = [
+    row('R', Constants.NO_PARENT),
+    row('B', 'R'),
+    row('D', 'R'),
+    row('C', 'B'),
+    row('E', 'C'),
+  ];
+  const orphaned = [row('T', 'missing'), row('U', 'T'), row('V', 'T')];
+
+  const fork = async (history, options) => {
+    getMessages.mockResolvedValue(history);
+    await forkConversation({ originalConvoId: 'abc123', requestUserId: 'user1', ...options });
+    return bulkSaveMessages.mock.lastCall[0].map(({ text }) => text).sort();
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    getConvo.mockResolvedValue(mockConversation);
+    bulkSaveConvos.mockResolvedValue(null);
+    bulkSaveMessages.mockResolvedValue(null);
+  });
+
+  test.each([
+    [ForkOptions.DIRECT_PATH, ['B', 'R'], ['T', 'U']],
+    [ForkOptions.INCLUDE_BRANCHES, ['B', 'D', 'R'], ['T', 'U', 'V']],
+    [ForkOptions.TARGET_LEVEL, ['B', 'D', 'R'], ['T', 'U', 'V']],
+    [ForkOptions.DEFAULT, [], []],
+  ])('%s copies the branch of the chosen message', async (option, inTree, apart) => {
+    await expect(fork(rooted, { targetMessageId: 'B', option })).resolves.toEqual(inTree);
+    await expect(fork([...rooted, ...orphaned], { targetMessageId: 'B', option })).resolves.toEqual(
+      inTree,
+    );
+    await expect(fork([...rooted, ...orphaned], { targetMessageId: 'U', option })).resolves.toEqual(
+      apart,
+    );
+  });
+
+  test.each([
+    [ForkOptions.DIRECT_PATH, ['B', 'C', 'E'], ['B']],
+    [ForkOptions.INCLUDE_BRANCHES, ['B', 'C', 'E'], ['B']],
+    [ForkOptions.TARGET_LEVEL, ['B', 'C', 'D', 'E'], ['B', 'D']],
+    [ForkOptions.DEFAULT, [], []],
+  ])('%s after a split never copies a message outside it', async (option, within, outside) => {
+    const split = { targetMessageId: 'B', splitAtTarget: true, option };
+    await expect(fork(rooted, { ...split, latestMessageId: 'E' })).resolves.toEqual(within);
+    await expect(
+      fork([...rooted, ...orphaned], { ...split, latestMessageId: 'E' }),
+    ).resolves.toEqual(within);
+    await expect(
+      fork([...rooted, ...orphaned], { ...split, latestMessageId: 'U' }),
+    ).resolves.toEqual(outside);
+  });
+});
+
 describe('duplicateConversation', () => {
   const branch = [
     ['q1', Constants.NO_PARENT],
@@ -900,6 +978,20 @@ describe('duplicateConversation', () => {
     expect(bulkSaveConvos.mock.calls[0][0][0]).not.toHaveProperty('subagentThread');
   });
 
+  test('does not copy pinned state when duplicating a pinned conversation', async () => {
+    getConvo.mockResolvedValue({
+      ...mockConversation,
+      pinned: true,
+    });
+
+    await duplicateConversation({
+      userId: 'user1',
+      conversationId: 'abc123',
+    });
+
+    expect(bulkSaveConvos.mock.calls[0][0][0]).not.toHaveProperty('pinned');
+  });
+
   test('does not log a submitted duplicate title', async () => {
     await duplicateConversation({
       userId: 'user1',
@@ -1018,6 +1110,25 @@ describe('forkSharedConversation', () => {
 
     expect(result).toBeTruthy();
     expect(bulkSaveMessages).toHaveBeenCalled();
+  });
+
+  test('reads a chat shared with a project from there and files the copy in it', async () => {
+    const loadSnapshot = jest.fn().mockResolvedValue({ share: mockShare });
+
+    await forkSharedConversation({
+      shareId: 'chat-1',
+      projectId: 'project-1',
+      requestUserId: 'user1',
+      loadSnapshot,
+      snapshotFiles: false,
+    });
+
+    expect(getSharedForkSnapshot).not.toHaveBeenCalled();
+    expect(loadSnapshot).toHaveBeenCalledWith(expect.objectContaining({ snapshotFiles: false }));
+    const [[conversations]] = bulkSaveConvos.mock.calls;
+    expect(conversations).toEqual([
+      expect.objectContaining({ user: 'user1', chatProjectId: 'project-1' }),
+    ]);
   });
 
   test('should clone shared messages into a conversation owned by the requesting user', async () => {
@@ -2344,5 +2455,24 @@ describe('native copy protected token admission', () => {
     await expect(
       duplicateConversation({ conversationId: 'source', userId: 'owner', filters }),
     ).rejects.toMatchObject({ code: 'content_filter_block' });
+  });
+
+  it('drops server-private providerItems when cloning messages for a fork', () => {
+    const builder = createImportBatchBuilder('owner');
+    builder.startConversation();
+    cloneMessagesWithTimestamps(
+      [
+        {
+          messageId: 'msg-1',
+          parentMessageId: Constants.NO_PARENT,
+          text: 'Answer',
+          isCreatedByUser: false,
+          providerItems: { 'think:0': { hash: 'h', replay: { secret: 'SIG_FORK' } } },
+        },
+      ],
+      builder,
+    );
+    expect(builder.messages[0]).not.toHaveProperty('providerItems');
+    expect(JSON.stringify(builder.messages[0])).not.toContain('SIG_FORK');
   });
 });

@@ -1,14 +1,6 @@
 import { useMemo } from 'react';
-import { MCPIcon } from '@librechat/client';
-import {
-  Bot,
-  Bookmark,
-  Workflow,
-  NotebookPen,
-  ScrollText,
-  ArrowRightToLine,
-  SlidersHorizontal,
-} from 'lucide-react';
+import { SectionIcons } from '@librechat/client';
+import { Bookmark, Workflow, ArrowRightToLine, SlidersHorizontal } from 'lucide-react';
 import {
   Permissions,
   EModelEndpoint,
@@ -100,7 +92,9 @@ export default function useSideNavLinks({
   });
   const { data: startupConfig } = useGetStartupConfig();
   const eventsEnabled = startupConfig?.agentEventsEnabled === true;
-  const { availableMCPServers } = useMCPServerManager();
+  const { availableMCPServers, loadError } = useMCPServerManager();
+  /** A list that could not be loaded keeps its link, which leads to the failed state. */
+  const mcpFailed = loadError != null;
 
   const { agentsConfig } = useGetAgentsConfig({ endpointsConfig });
   const { skillsEnabled } = useAgentCapabilities(agentsConfig?.capabilities);
@@ -117,7 +111,7 @@ export default function useSideNavLinks({
       links.push({
         title: 'com_sidepanel_agent_builder',
         label: '',
-        icon: Bot,
+        icon: SectionIcons.agents,
         id: EModelEndpoint.agents,
         Component: AgentPanelSwitch,
       });
@@ -127,7 +121,7 @@ export default function useSideNavLinks({
       links.push({
         title: 'com_ui_skills',
         label: '',
-        icon: ScrollText,
+        icon: SectionIcons.skills,
         id: 'skills',
         Component: SkillsAccordion,
       });
@@ -153,7 +147,7 @@ export default function useSideNavLinks({
       links.push({
         title: 'com_ui_prompts',
         label: '',
-        icon: NotebookPen,
+        icon: SectionIcons.prompts,
         id: 'prompts',
         Component: PromptsPanel,
       });
@@ -186,13 +180,13 @@ export default function useSideNavLinks({
     }
 
     if (
-      (hasAccessToUseMCPSettings && availableMCPServers && availableMCPServers.length > 0) ||
+      (hasAccessToUseMCPSettings && (availableMCPServers.length > 0 || mcpFailed)) ||
       hasAccessToCreateMCP
     ) {
       links.push({
         title: 'com_ui_mcp_servers',
         label: '',
-        icon: MCPIcon,
+        icon: SectionIcons.mcp,
         id: 'mcp-builder',
         Component: MCPBuilderPanel,
       });
@@ -227,6 +221,7 @@ export default function useSideNavLinks({
     endpointType,
     hasAccessToBookmarks,
     availableMCPServers,
+    mcpFailed,
     hasAccessToUseMCPSettings,
     hasAccessToCreateMCP,
     includeHidePanel,

@@ -1,8 +1,10 @@
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { join, win32 } from 'node:path';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
+import { parseCommandOutput } from 'librechat-data-provider';
 import { mkdtemp, mkdir, rm, readFile } from 'node:fs/promises';
 import { createBashProgrammaticToolCallingTool } from '@librechat/agents';
 import type { createBashProgrammaticToolCallingSchema } from '@librechat/agents';
@@ -28,6 +30,58 @@ import {
 } from './command';
 import { BACKGROUND_TOOL_INVOCATION_CONFIG_KEY } from '~/agents/invocation';
 
+/**
+ * Resolves the Bash executable for tests that run real shell commands: honors
+ * `LIBRECHAT_TEST_BASH`, uses `bash` on POSIX, and locates Git Bash on Windows
+ * without falling back to an ambiguous `PATH` lookup that could hit WSL.
+ */
+function resolveTestBash(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  exists: (file: string) => boolean = existsSync,
+): string {
+  const override = env.LIBRECHAT_TEST_BASH?.trim();
+  if (override) {
+    if (platform === 'win32' && !exists(override)) {
+      throw new Error(`LIBRECHAT_TEST_BASH points to a missing executable: ${override}`);
+    }
+    return override;
+  }
+  if (platform !== 'win32') {
+    return 'bash';
+  }
+  const candidates: string[] = [];
+  const roots = [
+    env.ProgramFiles ?? env.PROGRAMFILES,
+    env['ProgramFiles(x86)'],
+    env.LOCALAPPDATA ? win32.join(env.LOCALAPPDATA, 'Programs') : undefined,
+  ];
+  for (const root of roots) {
+    if (!root) {
+      continue;
+    }
+    candidates.push(win32.join(root, 'Git', 'bin', 'bash.exe'));
+    candidates.push(win32.join(root, 'Git', 'usr', 'bin', 'bash.exe'));
+  }
+  for (const entry of (env.PATH ?? env.Path ?? '').split(';')) {
+    const dir = entry.trim().replace(/^"|"$/g, '');
+    if (!dir || !exists(win32.join(dir, 'git.exe'))) {
+      continue;
+    }
+    candidates.push(win32.resolve(dir, '..', 'bin', 'bash.exe'));
+    candidates.push(win32.resolve(dir, '..', 'usr', 'bin', 'bash.exe'));
+    candidates.push(win32.join(dir, 'bash.exe'));
+  }
+  for (const candidate of candidates) {
+    if (exists(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    'Git Bash was not found. Install Git for Windows or set LIBRECHAT_TEST_BASH to bash.exe.',
+  );
+}
+
 describe('attached workspace Bash contract', () => {
   test('distinguishes durable workspace files from per-call and operator-managed state', () => {
     expect(ATTACHED_WORKSPACE_BASH_DESCRIPTION).toContain(
@@ -40,7 +94,6 @@ describe('attached workspace Bash contract', () => {
     );
     expect(ATTACHED_WORKSPACE_BASH_DESCRIPTION).toContain('global/system packages');
     expect(ATTACHED_WORKSPACE_BASH_DESCRIPTION).toContain('not the final one');
-    expect(ATTACHED_WORKSPACE_BASH_DESCRIPTION).toContain('scripts are not rewritten');
   });
 
   test('describes the read-only native sandbox filesystem only when the worker advertises it', () => {
@@ -612,7 +665,7 @@ describe('createAttachedWorkspaceBashTool', () => {
           const request = JSON.parse(String(init?.body)) as WorkspaceExecuteCommandRequest;
           requests.push(request.workspaceId);
           const cwd = request.workspaceId === 'librechat' ? librechat : agents;
-          const stdout = execFileSync('bash', ['-e', '-c', request.command], {
+          const stdout = execFileSync(resolveTestBash(), ['-e', '-c', request.command], {
             cwd,
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -705,6 +758,25 @@ describe('createAttachedWorkspaceBashTool', () => {
       ),
     ).toEqual([10_000, 80_000, 20_000]);
   });
+
+  test.each(['packages/api', 'workspace/packages/api'])(
+    'starts a command in the same folder for cwd %s',
+    async (cwd) => {
+      const fetchImpl: CodeBridgeFetch = jest.fn(async () => commandResponse());
+      const bashTool = createAttachedWorkspaceBashTool({
+        baseUrl: 'https://code.example.com/v1',
+        authHeaders: () => ({}),
+        workspaceId: 'project-a',
+        fetchImpl,
+      });
+
+      const output = await bashTool.invoke({ command: 'npm test', cwd });
+
+      const [, init] = (fetchImpl as jest.Mock).mock.calls[0];
+      expect(JSON.parse(String(init?.body))).toMatchObject({ cwd: 'packages/api' });
+      expect(output).toContain('[starting directory: "workspace/packages/api"]');
+    },
+  );
 
   describe('detached background commands', () => {
     const background = { configurable: { [BACKGROUND_TOOL_INVOCATION_CONFIG_KEY]: true } };
@@ -1215,7 +1287,7 @@ describe('createAttachedWorkspaceBashTool', () => {
       const root = join(directory, 'project');
       await mkdir(join(root, 'child'), { recursive: true });
       const run = (command: string, cwd: string) =>
-        execFileSync(process.env.LIBRECHAT_TEST_BASH ?? 'bash', ['-c', command], {
+        execFileSync(resolveTestBash(), ['-c', command], {
           cwd,
           encoding: 'utf8',
         });
@@ -1247,6 +1319,47 @@ describe('createAttachedWorkspaceBashTool', () => {
     } finally {
       await rm(directory, { recursive: true, force: true, maxRetries: 3 });
     }
+  });
+
+  test('resolves Git Bash on Windows without falling back to WSL bash', () => {
+    expect(resolveTestBash({}, 'linux', () => false)).toBe('bash');
+    expect(resolveTestBash({ LIBRECHAT_TEST_BASH: ' /custom/bash ' }, 'linux', () => false)).toBe(
+      '/custom/bash',
+    );
+    expect(
+      resolveTestBash(
+        { LIBRECHAT_TEST_BASH: 'D:\\Tools\\Git\\bin\\bash.exe' },
+        'win32',
+        (file) => file === 'D:\\Tools\\Git\\bin\\bash.exe',
+      ),
+    ).toBe('D:\\Tools\\Git\\bin\\bash.exe');
+    expect(() =>
+      resolveTestBash({ LIBRECHAT_TEST_BASH: 'D:\\missing\\bash.exe' }, 'win32', () => false),
+    ).toThrow('LIBRECHAT_TEST_BASH points to a missing executable');
+    expect(
+      resolveTestBash(
+        { ProgramFiles: 'C:\\Program Files' },
+        'win32',
+        (file) => file === 'C:\\Program Files\\Git\\bin\\bash.exe',
+      ),
+    ).toBe('C:\\Program Files\\Git\\bin\\bash.exe');
+    expect(
+      resolveTestBash(
+        { PATH: 'C:\\Windows\\System32;D:\\Portable\\Git\\cmd' },
+        'win32',
+        (file) =>
+          file === 'C:\\Windows\\System32\\bash.exe' ||
+          file === 'D:\\Portable\\Git\\cmd\\git.exe' ||
+          file === 'D:\\Portable\\Git\\bin\\bash.exe',
+      ),
+    ).toBe('D:\\Portable\\Git\\bin\\bash.exe');
+    expect(() =>
+      resolveTestBash(
+        { PATH: 'C:\\Windows\\System32' },
+        'win32',
+        (file) => file === 'C:\\Windows\\System32\\bash.exe',
+      ),
+    ).toThrow('LIBRECHAT_TEST_BASH');
   });
 
   test('forwards a bounded per-call execution timeout', async () => {
@@ -2334,4 +2447,126 @@ test('the programmatic SDK receives the bounded ceiling and default even when wo
   const schema = tool.schema as ReturnType<typeof createBashProgrammaticToolCallingSchema>;
   expect(schema.properties.timeout.default).toBe(38750);
   expect(schema.properties.timeout.description).toContain('cap: 38750 milliseconds');
+});
+
+describe('the secrets of an agent for a command', () => {
+  const form = (id: string) => ({ version: 1 as const, senderKey: id, nonce: 'n', data: 'd' });
+  const sent = (fetchImpl: jest.Mock): WorkspaceExecuteCommandRequest[] =>
+    fetchImpl.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+  const refused = () =>
+    Response.json({ error: 'Command secrets', code: 'SECRETS_UNAVAILABLE' }, { status: 409 });
+  const createBash = (
+    fetchImpl: jest.Mock,
+    sealSecrets: Parameters<typeof createAttachedWorkspaceBashTool>[0]['sealSecrets'],
+  ) =>
+    createAttachedWorkspaceBashTool({
+      baseUrl: 'https://code.example.com/v1',
+      authHeaders: () => ({}),
+      workspaceId: 'project-a',
+      linkedWorktrees: true,
+      fetchImpl,
+      sealSecrets,
+    });
+
+  test('are sealed for the command as it is sent to its lane', async () => {
+    const fetchImpl = jest.fn(async () => commandResponse());
+    const sealSecrets = jest.fn(async () => ({ sealed: form('one'), own: [], unavailable: [] }));
+    const output = await createBash(fetchImpl, sealSecrets).invoke({
+      command: 'npm test',
+      cwd: '.worktrees/fix-a/packages',
+    });
+    expect(sealSecrets).toHaveBeenCalledWith(
+      expect.objectContaining({ worktree: 'fix-a', cwd: 'packages', command: 'npm test' }),
+      { requestId: expect.stringMatching(/^[a-z0-9-]{36}$/), bypassCache: undefined },
+    );
+    expect(sent(fetchImpl)).toEqual([expect.objectContaining({ secrets: form('one') })]);
+    expect(output).toMatch(/\[exit code: 0\]$/);
+  });
+
+  test('leave a command without any as it was', async () => {
+    const fetchImpl = jest.fn(async () => commandResponse());
+    const none = async () => ({ sealed: null, own: [], unavailable: [] });
+    await createBash(fetchImpl, none).invoke({ command: 'ls' });
+    await createBash(fetchImpl, undefined).invoke({ command: 'ls' });
+    for (const request of sent(fetchImpl)) expect(request).not.toHaveProperty('secrets');
+  });
+
+  test('are sealed once more, under a new id and a fresh key, after the worker restarted', async () => {
+    const fetchImpl = jest
+      .fn()
+      .mockResolvedValueOnce(refused())
+      .mockResolvedValueOnce(commandResponse({ stdout: 'done' }));
+    const sealSecrets = jest
+      .fn()
+      .mockResolvedValueOnce({ sealed: form('old'), own: [], unavailable: [] })
+      .mockResolvedValueOnce({ sealed: form('new'), own: [], unavailable: [] });
+    const bash = createBash(fetchImpl, sealSecrets);
+    await expect(bash.invoke({ command: 'npm test' })).resolves.toContain('done');
+    expect(sent(fetchImpl).map(({ secrets }) => secrets?.senderKey)).toEqual(['old', 'new']);
+    const [[, first], [, second]] = sealSecrets.mock.calls;
+    expect(second.bypassCache).toBe(true);
+    expect(second.requestId).not.toBe(first.requestId);
+
+    fetchImpl.mockImplementation(async () => refused());
+    sealSecrets.mockResolvedValue({ sealed: form('x'), own: [], unavailable: [] });
+    fetchImpl.mockClear();
+    await expect(bash.invoke({ command: 'npm test' })).rejects.toThrow('SECRETS_UNAVAILABLE');
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  test('are named after the verdict where the command did without them', async () => {
+    const answer = { sealed: null, own: ['SHOP_TOKEN', 'CRM_KEY'], unavailable: ['OLD_KEY'] };
+    const run = async (command: string, result: Record<string, unknown>) => {
+      const fetchImpl = jest.fn(async () => commandResponse(result));
+      return parseCommandOutput(
+        await createBash(fetchImpl, async () => answer).invoke({ command }),
+      );
+    };
+    const stderr = 'Error: SHOP_TOKEN is not set, and neither is OLD_KEY';
+    expect(await run('npm run deploy', { exitCode: 1, stderr })).toMatchObject({
+      exitCode: 1,
+      ownSecrets: ['SHOP_TOKEN'],
+      trailer: expect.stringContaining('[secrets not available: OLD_KEY.'),
+    });
+    const stdout = "KeyError: 'CRM_KEY'";
+    expect((await run('python a.py | tail', { stdout }))?.ownSecrets).toEqual(['CRM_KEY']);
+    for (const command of ['curl -H "X-Key: $CRM_KEY" x', 'echo "${CRM_KEY}"']) {
+      expect((await run(command, {}))?.ownSecrets).toEqual(['CRM_KEY']);
+    }
+  });
+
+  test.each([
+    ['a search without a match', 'grep -rn needle src', { exitCode: 1 }],
+    ['a failing test', 'npm test', { exitCode: 1, stdout: '1 failed', stderr: 'expected 2' }],
+    ['a longer name', 'echo $MY_SHOP_TOKEN', { exitCode: 1, stderr: 'CRM_KEYS and OLD_KEY2' }],
+    ['a command that needs none', 'ls', { exitCode: 0 }],
+  ])('are not named for %s', async (_name, command, result) => {
+    const answer = { sealed: null, own: ['SHOP_TOKEN', 'CRM_KEY'], unavailable: ['OLD_KEY'] };
+    const fetchImpl = jest.fn(async () => commandResponse(result));
+    const output = await createBash(fetchImpl, async () => answer).invoke({ command });
+    const parsed = parseCommandOutput(output);
+    expect(parsed?.trailer).toBe(`[exit code: ${result.exitCode}]`);
+    expect(parsed?.ownSecrets ?? []).toEqual([]);
+  });
+
+  test('are described by name and host, or as unusable on this computer', () => {
+    const names = [{ name: 'SHOP_TOKEN', hosts: ['api.example.com', 'eu.example.com'] }];
+    const describeWith = (secrets?: Parameters<typeof buildAttachedWorkspaceBashDescription>[4]) =>
+      buildAttachedWorkspaceBashDescription(false, undefined, false, false, secrets);
+    expect(describeWith({ names, supported: true })).toContain(
+      '- $SHOP_TOKEN: api.example.com, eu.example.com',
+    );
+    const unusable = 'cannot use: SHOP_TOKEN. Commands run without them.';
+    const outdated = describeWith({ names, supported: false });
+    expect(outdated).toContain(unusable);
+    expect(outdated).toContain('@librechat/code on that computer is older than 0.2.0');
+    expect(outdated).toContain('older than v1.29.12, which only an admin can update');
+    expect(outdated).toContain('then `lc-code access` with your level');
+    const disabled = describeWith({ names, supported: false, disabled: true });
+    expect(disabled.endsWith(unusable)).toBe(true);
+    for (const supported of [true, false]) {
+      expect(describeWith({ names: [], supported })).toBe(describeWith());
+      expect(describeWith({ supported })).toBe(describeWith());
+    }
+  });
 });

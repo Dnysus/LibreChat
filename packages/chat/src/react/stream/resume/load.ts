@@ -6,6 +6,7 @@ import type { TMessage, Agents } from 'librechat-data-provider';
 import type { MissedRun } from './finished';
 import {
   hasSubmissionUserMessage,
+  hasConcreteConversationId,
   getGenerationProtocolVersion,
   supportsGenerationProtocolV2,
   buildMinimalResumeSubmission,
@@ -39,26 +40,52 @@ import { useStreamHost } from '../host';
  * @param messagesLoaded - Whether the messages query has finished loading (prevents race condition)
  */
 export function useResumeOnLoad(
-  conversationId: string | undefined,
+  routeConversationId: string | undefined,
   getMessages: () => TMessage[] | undefined,
   runIndex = 0,
   messagesLoaded = true,
-): void {
+): boolean {
   const jotaiStore = useStore();
   const cache = useChatHost().useMessageCache();
   const setSubmission = useSetAtom(submissionByIndex(runIndex));
   const setSubmissionStart = useSetAtom(submissionStartFamily(runIndex));
   const currentSubmission = useSubmission(runIndex);
   const isSubmitting = useIsSubmitting(runIndex);
-  const attachedGenerationCreatedAt = useAtomValue(
-    activeGenerationCreatedAtByConvoId(conversationId ?? ''),
-  );
   const streamHost = useStreamHost();
   const {
     configLoaded,
     retentionMode,
     conversation: currentConversation,
   } = streamHost.useResumeSettings(runIndex);
+  const paneConversationId = currentConversation?.conversationId;
+  const concretePaneConversationId =
+    paneConversationId != null && hasConcreteConversationId(paneConversationId)
+      ? paneConversationId
+      : undefined;
+  const newConvoGenerationCreatedAt = useAtomValue(
+    activeGenerationCreatedAtByConvoId(Constants.NEW_CONVO),
+  );
+  const paneGenerationCreatedAt = useAtomValue(
+    activeGenerationCreatedAtByConvoId(concretePaneConversationId ?? ''),
+  );
+  /**
+   * A new chat updates the address bar via `history.replaceState` while the router stays on
+   * `/c/new` until `finalHandler` navigates. If the first turn hands off to a replacement
+   * generation before `finalHandler` runs, both `NEW_CONVO` and the adopted pane conversation
+   * carry the replacement's epoch while `isSubmitting` stays true; resolve to that concrete id
+   * so resume-on-load can attach the replacement instead of skipping the new-chat route.
+   */
+  const conversationId =
+    routeConversationId === Constants.NEW_CONVO &&
+    isSubmitting &&
+    concretePaneConversationId != null &&
+    newConvoGenerationCreatedAt != null &&
+    paneGenerationCreatedAt === newConvoGenerationCreatedAt
+      ? concretePaneConversationId
+      : routeConversationId;
+  const attachedGenerationCreatedAt = useAtomValue(
+    activeGenerationCreatedAtByConvoId(conversationId ?? ''),
+  );
   const endpoint = currentConversation?.endpoint;
   const endpointType = currentConversation?.endpointType;
   const resumableEnabled = !isRetiredEndpoint(endpoint) && !isRetiredEndpoint(endpointType);
@@ -129,6 +156,11 @@ export function useResumeOnLoad(
   const hasStaleSubmissionForDifferentConvo =
     !!currentSubmission && submissionConvoId != null && submissionConvoId !== conversationId;
   /**
+   * The first turn of a new chat leaves a submission without a conversation id. Only the history
+   * tells whose it is, so until that request has settled it is neither this chat's nor another's.
+   */
+  const isSubmissionUnplaced = !!currentSubmission && submissionConvoId == null && !messagesLoaded;
+  /**
    * A submission only stands in for an attachment while one is actually live.
    * The FINAL path never clears the atom, so a pane that just finished a run
    * keeps holding the submission it completed — bookkeeping, not a stream.
@@ -175,6 +207,7 @@ export function useResumeOnLoad(
     dataUpdatedAt: streamStatusUpdatedAt,
     isSuccess,
     isFetching,
+    isError,
   } = streamHost.useStreamStatus(conversationId, shouldCheck, visit);
 
   useEffect(() => {
@@ -469,8 +502,24 @@ export function useResumeOnLoad(
     setExternalRunArm,
     setSubmission,
     routeConversationLoaded: currentConversation?.conversationId === conversationId,
+    isSubmissionUnplaced,
     hasActiveSubmissionForThisConvo,
     hasLiveSubmissionForThisConvo,
     attachedGenerationCreatedAt,
   });
+
+  return (
+    resumableEnabled &&
+    Boolean(conversationId) &&
+    conversationId !== Constants.NEW_CONVO &&
+    !isSubmitting &&
+    (attachedGenerationCreatedAt != null ||
+      (!hasActiveSubmissionForThisConvo &&
+        processedConvoRef.current !== conversationId &&
+        (isFetching ||
+          !messagesLoaded ||
+          !startupConfigSettled ||
+          (isSuccess && streamStatus?.active === true && Boolean(streamStatus.streamId)) ||
+          (!isSuccess && isError !== true))))
+  );
 }

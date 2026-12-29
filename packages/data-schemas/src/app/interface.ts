@@ -102,6 +102,7 @@ export async function loadDefaultInterface({
     autoSubmitFromUrl: interfaceConfig?.autoSubmitFromUrl ?? defaults.autoSubmitFromUrl,
     colorModeFromUrl: interfaceConfig?.colorModeFromUrl ?? defaults.colorModeFromUrl,
     buildInfo: interfaceConfig?.buildInfo ?? defaults.buildInfo,
+    updateNotice: interfaceConfig?.updateNotice ?? defaults.updateNotice,
     mascot: interfaceConfig?.mascot ?? defaults.mascot,
     contextUsage: interfaceConfig?.contextUsage ?? defaults.contextUsage,
     artifactUndocking: interfaceConfig?.artifactUndocking ?? defaults.artifactUndocking,
@@ -112,6 +113,9 @@ export async function loadDefaultInterface({
     contextCost: interfaceConfig?.contextCost ?? defaults.contextCost,
     feedback: interfaceConfig?.feedback ?? defaults.feedback,
     insights: interfaceConfig?.insights ?? defaults.insights,
+    usageStats: interfaceConfig?.usageStats ?? defaults.usageStats,
+    usageStatsRetentionDays:
+      interfaceConfig?.usageStatsRetentionDays ?? defaults.usageStatsRetentionDays,
     currency: interfaceConfig?.currency ?? defaults.currency,
     theme: interfaceConfig?.theme,
     logo: interfaceConfig?.logo,
@@ -150,6 +154,7 @@ export async function loadDefaultInterface({
     remoteAgents: interfaceConfig?.remoteAgents,
     agentEvents: interfaceConfig?.agentEvents,
     skills: interfaceConfig?.skills,
+    artifacts: interfaceConfig?.artifacts,
     sharedLinks: interfaceConfig?.sharedLinks,
     schedules: interfaceConfig?.schedules,
 

@@ -13,6 +13,7 @@ import {
   resolveChatProjectContext,
   CHAT_PROJECT_CONTEXT_UNAVAILABLE,
 } from './context';
+import { markChatSentence } from '../agents/failures/host';
 import { getSafeErrorMetadata } from '../utils/errors';
 import { isListedChatJob } from '~/stream/metadata';
 
@@ -104,7 +105,7 @@ export async function hasResumeProjectContextChanged(
   }
   let currentKey = getChatProjectContextKey(context);
   if (typeof expectedKey !== 'string') {
-    if (context != null && (context.instructions.trim() !== '' || context.file_ids.length > 0)) {
+    if (context != null && (context.instructions.trim() !== '' || context.files.length > 0)) {
       deps.logger.warn(
         '[ResumeAgentController] Resuming a pause without a recorded project context key under the current project context',
         { conversationId, projectId: context.projectId },
@@ -143,7 +144,7 @@ export async function rejectChangedResumeProjectContext(
   }
   let finalized: boolean;
   try {
-    finalized = await deps.finalizeJob(PROJECT_CONTEXT_CHANGED_REASON);
+    finalized = await deps.finalizeJob(markChatSentence(PROJECT_CONTEXT_CHANGED_REASON));
   } catch (error) {
     deps.logger.error(
       '[ResumeAgentController] Failed to finalize stale project-context resume',

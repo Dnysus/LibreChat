@@ -6,7 +6,7 @@ import { bindToolApproval, bindToolApprovalIdentity, getToolApprovalIdentity } f
  * @module packages/api/src/tools/definitions
  */
 
-import { Providers, GitHubCompareToolName, CalculatorToolName } from '@librechat/agents';
+import { Providers, GitHubCompareToolName } from '@librechat/agents';
 import {
   Constants,
   isActionTool,
@@ -19,6 +19,7 @@ import type { LCToolRegistry, JsonSchemaType, LCTool, GenericTool } from '@libre
 import type { AgentToolOptions } from 'librechat-data-provider';
 import type { CodeEnvironmentConfig, CodeExecutionContext } from '~/agents/execution';
 import type { CodeCapabilityConfigLoader } from '~/code/capabilities';
+import type { PromptCacheConfig } from '~/agents/promptCache';
 import type { MCPToolAlias, ToolDefinition } from './classification';
 import type { MCPUnloaded } from '~/agents/authority/readiness';
 import { resolveJsonSchemaRefs, normalizeJsonSchema, sanitizeGeminiSchema } from '~/mcp/zod';
@@ -28,6 +29,7 @@ import { buildToolClassification } from './classification';
 import { getToolDefinition } from './registry/definitions';
 import { toolkitExpansion, toolkitParent } from './toolkits/mapping';
 import { isMCPAllPlaceholder } from '~/mcp/utils';
+import { orderNames } from '~/agents/promptCache';
 
 export interface MCPServerTool {
   function?: {
@@ -80,6 +82,8 @@ export interface LoadToolDefinitionsParams {
    * unavailable server's names.
    */
   accessibleServerNames?: readonly string[];
+  /** With `promptCache.stableContext` the tools of an `mcp_all` server are ordered by name. */
+  config?: PromptCacheConfig;
   /**
    * Upper bound on MCP server catalog lookups in flight at once: the deployment's
    * `concurrency.mcpCatalogLookups`. A cold lookup can reconnect a server or spawn its process,
@@ -95,6 +99,8 @@ export interface ActionToolDefinition {
   /** True when the action authenticates via OAuth — its calls may block on an
    *  interactive login prompt, so it must never be dispatched in the background. */
   oauth?: boolean;
+  /** Both names of the tool, of which `name` is the one that the agent lists. */
+  names?: { present: string; older: string };
 }
 
 export interface LoadToolDefinitionsDeps {
@@ -117,7 +123,7 @@ export interface LoadToolDefinitionsResult {
   toolDefinitions: (ToolDefinition | LCTool)[];
   toolRegistry: LCToolRegistry;
   hasDeferredTools: boolean;
-  /** Both-direction identity aliases for MCP tools whose key spelling changed */
+  /** Both-direction identity aliases for MCP tools whose key spelling changed, and for actions */
   mcpToolAliases: MCPToolAlias[];
   mcpResolution: {
     expectedToolCount: number;
@@ -190,6 +196,8 @@ async function resolveServerCatalogs({
   serverKeys: readonly string[];
   concurrency: number;
   accessibleServerNames?: readonly string[];
+  /** With `promptCache.stableContext` the tools of an `mcp_all` server are ordered by name. */
+  config?: PromptCacheConfig;
   serverNameAliases: ReadonlyMap<string, string>;
   getOrFetchMCPServerTools: LoadToolDefinitionsDeps['getOrFetchMCPServerTools'];
 }): Promise<ServerCatalog[]> {
@@ -248,6 +256,7 @@ export async function loadToolDefinitions(
     rawServerNames,
     accessibleServerNames,
     mcpCatalogLookups = DEFAULT_LOOKUP_CONCURRENCY.mcpCatalogLookups,
+    config,
   } = params;
   const {
     getOrFetchMCPServerTools,
@@ -479,7 +488,9 @@ export async function loadToolDefinitions(
     else if (!expectedServers.has(unloadedAs)) expectedServers.set(unloadedAs, false);
 
     if (isMCPAllPlaceholder(toolName)) {
-      for (const [actualToolName, toolDef] of Object.entries(serverTools)) {
+      const toolNames = Object.keys(serverTools);
+      for (const actualToolName of orderNames(config, toolNames)) {
+        const toolDef = serverTools[actualToolName];
         if (toolDef?.function) {
           mcpToolDefs.push(
             bindToolApprovalIdentity(
@@ -541,9 +552,15 @@ export async function loadToolDefinitions(
   }
 
   const oauthActionToolNames: string[] = [];
+  const actionAliases: MCPToolAlias[] = [];
   const actionToolDefs: ToolDefinition[] = fetchedActionDefs.map((def) => {
     if (def.oauth === true) {
       oauthActionToolNames.push(def.name);
+    }
+    if (def.names != null && def.names.present !== def.names.older) {
+      const { present, older } = def.names;
+      const aliasName = def.name === present ? older : present;
+      actionAliases.push({ name: def.name, aliasName, present });
     }
     return {
       name: def.name,
@@ -609,7 +626,7 @@ export async function loadToolDefinitions(
         description: builtInDef.description,
         parameters: builtInDef.parameters,
         allowed_callers: ['direct'],
-        ...(builtInDef.name === CalculatorToolName && { toolType: 'builtin' }),
+        toolType: 'builtin',
       });
     }
   }
@@ -624,7 +641,7 @@ export async function loadToolDefinitions(
     toolDefinitions: allDefinitions,
     toolRegistry,
     hasDeferredTools,
-    mcpToolAliases: classificationResult.mcpToolAliases,
+    mcpToolAliases: [...classificationResult.mcpToolAliases, ...actionAliases],
     mcpResolution: {
       expectedToolCount: expectedMCPToolCount,
       resolvedToolCount: resolvedMCPToolCount,

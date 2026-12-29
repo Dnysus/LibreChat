@@ -2,7 +2,7 @@ import React from 'react';
 import { RecoilRoot } from 'recoil';
 import { render as rtlRender, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { ContentTypes, ErrorTypes, ViolationTypes } from 'librechat-data-provider';
+import { ErrorTypes, ContentTypes, ARTIFACT_GUIDE, ViolationTypes } from 'librechat-data-provider';
 import type { TAttachment, TMessage, TMessageContentParts } from 'librechat-data-provider';
 import SearchContent, {
   rendersMarkdownLite,
@@ -100,6 +100,26 @@ describe('SearchContent', () => {
     expect(screen.queryByTestId('markdown-lite')).not.toBeInTheDocument();
   });
 
+  it('leaves what stands for a file to its card, where the row has one', () => {
+    const content = [
+      { type: ContentTypes.TEXT, text: 'Look at this' },
+      { type: ContentTypes.TEXT, text: '[Image]' },
+    ] as TMessageContentParts[];
+    const shown = (files?: TMessage['files']) => {
+      const row = message({ isCreatedByUser: true, content, files });
+      const view = render(
+        <RecoilRoot>
+          <SearchContent message={row} />
+        </RecoilRoot>,
+      );
+      const text = view.container.textContent;
+      view.unmount();
+      return text;
+    };
+    expect(shown([{ file_id: 'a', parts: [1] }])).toBe('Look at this');
+    expect(shown()).toBe('Look at this[Image]');
+  });
+
   it('keeps rendering an ordinary text-only row as markdown', () => {
     render(
       <RecoilRoot>
@@ -129,6 +149,50 @@ describe('SearchContent', () => {
     expect(dispatcher).toHaveTextContent(text);
     expect(dispatcher).not.toHaveAttribute('data-endpoint');
     expect(dispatcher).toHaveAttribute('data-source-endpoint', 'anthropic');
+  });
+
+  it('leaves out the artifact guide unless it failed, and keeps the place of what follows', () => {
+    const guide = (output: string, runStepStatus?: string) =>
+      ({
+        type: ContentTypes.TOOL_CALL,
+        tool_call: {
+          id: 'guide',
+          name: ARTIFACT_GUIDE,
+          args: '{}',
+          progress: 1,
+          output,
+          runStepStatus,
+        },
+      }) as TMessageContentParts;
+    const text = JSON.stringify({ type: ViolationTypes.MESSAGE_LIMIT });
+    const draw = (first: TMessageContentParts) =>
+      render(
+        <RecoilRoot>
+          <SearchContent
+            message={message({
+              endpoint: 'agents',
+              model: 'agent_root',
+              content: [
+                first,
+                {
+                  type: ContentTypes.AGENT_UPDATE,
+                  agent_update: { agentId: 'agent_writer', index: 1 },
+                } as TMessageContentParts,
+                { type: ContentTypes.ERROR, error: text } as TMessageContentParts,
+              ],
+            })}
+          />
+        </RecoilRoot>,
+      );
+    const { unmount } = draw(guide('# How to write artifacts'));
+    expect(screen.queryByText(/artifact_guide/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId('error-dispatcher')).toHaveAttribute(
+      'data-source-agent',
+      'agent_writer',
+    );
+    unmount();
+    draw(guide('Error processing tool artifact_guide: unavailable', 'failed'));
+    expect(screen.getAllByText(/artifact_guide/i).length).toBeGreaterThan(0);
   });
 
   it('resolves an error part after a handoff to the agent the run was handed to', () => {
@@ -174,5 +238,57 @@ describe('SearchContent', () => {
     );
 
     expect(screen.getByTestId('markdown-lite')).toHaveAttribute('data-files', 'deck.pptx');
+  });
+
+  it('shows the unfinished notice when stopped before the first word or on plain text', () => {
+    const { unmount } = render(
+      <RecoilRoot>
+        <SearchContent
+          message={message({ isCreatedByUser: false, unfinished: true, text: '', content: [] })}
+        />
+      </RecoilRoot>,
+    );
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'This response stopped before it finished. Regenerate it or send a new message.',
+    );
+    unmount();
+
+    render(
+      <RecoilRoot>
+        <SearchContent
+          message={message({ isCreatedByUser: false, unfinished: true, text: 'Partial' })}
+        />
+      </RecoilRoot>,
+    );
+    expect(screen.getByTestId('markdown-lite')).toHaveTextContent('Partial');
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'This response stopped before it finished. Regenerate it or send a new message.',
+    );
+  });
+
+  it('does not add an unfinished notice alongside an error part on an unfinished reply', () => {
+    render(
+      <RecoilRoot>
+        <SearchContent
+          message={message({
+            isCreatedByUser: false,
+            unfinished: true,
+            content: [
+              {
+                type: ContentTypes.ERROR,
+                error: 'Approval expired before a decision was made',
+              } as TMessageContentParts,
+            ],
+          })}
+        />
+      </RecoilRoot>,
+    );
+
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByTestId('error-dispatcher')).toHaveTextContent(
+      'Approval expired before a decision was made',
+    );
   });
 });

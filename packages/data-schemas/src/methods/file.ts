@@ -16,6 +16,7 @@ import type {
 import type { QueryFilter, PipelineStage, SortOrder, Model } from 'mongoose';
 import type {
   IMongoFile,
+  StoredBlobFile,
   RunArtifactFile,
   ResponseArtifactFile,
   ResponseArtifactQuery,
@@ -29,16 +30,18 @@ import type {
   DeleteFilesOptions,
   DeleteFilesResult,
 } from '~/types/file';
+import type { IChatProject, IChatProjectDocument, ProjectFileRef } from '~/types';
 import type { ReleaseResult } from './retentionFiles';
-import type { IChatProjectDocument } from '~/types';
 import { buildCursorPredicate, decodeFileCursor, encodeFileCursor } from './fileCursor';
+import { matchProjectFiles, projectFileRefs } from '~/utils/projectFiles';
 import { fileContentUpdate, writesFileContent } from './fileContent';
+import { findChatFileIds, findUsedFileIds } from './usedFiles';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
+import { escapeRegExp, matchStoredURL } from '~/utils/string';
 import { readResponseArtifactCatalog } from './artifacts';
 import { detachPurgedMessageFile } from './messageFiles';
 import { createFileTrashMethods } from './fileTrash';
 import { releaseHeldFiles } from './retentionFiles';
-import { escapeRegExp } from '~/utils/string';
 import logger from '../config/winston';
 
 /** A loaded file record, named by the fields that identify it: `file_id` is not unique alone. */
@@ -60,6 +63,7 @@ export type WorkspaceImportRecord = {
 };
 
 export type ClearFileEmbeddingsParams = {
+  deletionToken?: string;
   file_id: string;
   userId: string;
   tenantId?: string | null;
@@ -188,6 +192,12 @@ export type ProjectFileRecord = {
   text?: string;
 };
 
+/** A user's stored file as a run reads it, without database types. */
+export type OwnedFileRecord = Pick<
+  ProjectFileRecord,
+  'file_id' | 'filename' | 'filepath' | 'storageKey' | 'bytes' | 'type' | 'metadata' | 'expiredAt'
+> & { source: string };
+
 type ProjectFileRecordSource = Pick<
   IMongoFile,
   | '_id'
@@ -253,8 +263,10 @@ function normalizeProjectFileRecord(file: ProjectFileRecordSource): ProjectFileR
   };
 }
 
-export type ProjectFilesOptions = FileOwnerScope & {
-  fileIds: string[];
+export type ProjectFilesOptions = {
+  /** Take them from a project the caller was just let into, through `projectFileRefs`. */
+  files: readonly ProjectFileRef[];
+  tenantId?: string | null;
   includeContent?: boolean;
 };
 
@@ -351,6 +363,13 @@ function fileStorageCleanupFilter(data: FileStorageCleanupParams): QueryFilter<I
       : { embedded: { $ne: true } }),
   };
 }
+
+/**
+ * Most times a clean-up reads projects again after a concurrent change. A termination bound and not
+ * a setting: one edit landing in between costs one round, and a reference left behind only shows
+ * its file as unavailable.
+ */
+const DETACH_ATTEMPTS = 8;
 
 // Internal driver batch bound, not a limit on the number of files a turn can use.
 const FILE_USAGE_BATCH_SIZE = 100;
@@ -551,6 +570,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     limit?: number | null,
     options?: { includeTrashed?: boolean },
   ) => Promise<IMongoFile[] | null>;
+  getAzureFiles: (userId: string, urls: string[]) => Promise<StoredBlobFile[]>;
   getProjectFiles: (options: ProjectFilesOptions) => Promise<ProjectFileRecord[]>;
   getAvailableProjectFiles: (
     options: AvailableProjectFilesOptions,
@@ -564,12 +584,21 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     toolResourceSet?: Set<EToolResources>,
     ownerScope?: FileOwnerScope,
   ) => Promise<IMongoFile[]>;
+  getAgentUploadIds: (fileIds: string[], userId: string) => Promise<string[]>;
+  getUsedFileIds: (fileIds: string[], tenantId?: string | null) => Promise<string[]>;
+  /** The ids of the files these chats carry that this user owns. */
+  getChatFileIds: (
+    conversationIds: string[],
+    scope: { userId: string; tenantId?: string | null },
+  ) => Promise<string[]>;
   getCodeGeneratedFiles: (
     conversationId: string,
     threadFileIds?: string[],
     ownerScope?: FileOwnerScope,
   ) => Promise<IMongoFile[]>;
   getUserCodeFiles: (fileIds: string[], ownerScope: FileOwnerScope) => Promise<IMongoFile[]>;
+  getOwnedFiles: (fileIds: string[], owner: FileOwnerScope) => Promise<OwnedFileRecord[]>;
+  getOwnedFileContents: (fileIds: string[], owner: FileOwnerScope) => Promise<IMongoFile[]>;
   getDeferredProvisionFiles: (
     fileIds: string[],
     ownerScope: FileOwnerScope,
@@ -774,7 +803,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
       const published = await File.findOneAndUpdate(
         filter,
         { $setOnInsert: insert },
-        { upsert: true, new: true, runValidators: true, timestamps: false },
+        { upsert: true, returnDocument: 'after', runValidators: true, timestamps: false },
       ).lean<RunArtifactDocument>();
       if (published == null) {
         throw new Error('Run artifact publication did not produce a file');
@@ -836,6 +865,26 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     }
     return await query.sort(sortOptions).lean<IMongoFile[]>();
   }
+
+  /** A user's live Azure files stored at one of these blob URLs, whatever query each was saved with. */
+  async function getAzureFiles(userId: string, urls: string[]): Promise<StoredBlobFile[]> {
+    const files = await getFiles(
+      {
+        user: userId,
+        source: FileSources.azure_blob,
+        filepath: { $in: urls.map(matchStoredURL) },
+      },
+      null,
+      { file_id: 1, user: 1, tenantId: 1, filepath: 1 },
+    );
+    return (files ?? []).map(({ file_id, user, tenantId, filepath }) => ({
+      file_id,
+      user: user.toString(),
+      tenantId,
+      filepath,
+    }));
+  }
+
   async function listCatalogFiles({
     userId,
     tenantId,
@@ -1065,15 +1114,20 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
       return tagged.slice(0, limit + 1);
     };
 
-    const [rows, total, facetRows] = await Promise.all([
+    // Facets cover the full library, independent of filters and the page cursor.
+    const countWithFacets = includeTotal && includeFacets && !search && !source && !context;
+    const [rows, filteredTotal, facetRows] = await Promise.all([
       fetchRows(),
-      includeTotal ? File.countDocuments(baseFilter) : Promise.resolve(undefined),
+      includeTotal && !countWithFacets
+        ? File.countDocuments(baseFilter)
+        : Promise.resolve(undefined),
       includeFacets
-        ? File.aggregate<FileListFacets>([
+        ? File.aggregate<FileListFacets & { total?: number }>([
             { $match: facetsMatch },
             {
               $group: {
                 _id: null,
+                ...(countWithFacets && { total: { $sum: 1 } }),
                 sources: { $addToSet: { $ifNull: ['$source', null] } },
                 contexts: { $addToSet: { $ifNull: ['$context', null] } },
               },
@@ -1105,6 +1159,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
       });
     }
 
+    const total = countWithFacets ? (facetRows?.[0]?.total ?? 0) : filteredTotal;
     const facets =
       facetRows !== undefined
         ? {
@@ -1126,17 +1181,20 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
   }
 
   async function getProjectFiles({
-    fileIds,
-    userId,
+    files: refs,
     tenantId,
     includeContent = false,
   }: ProjectFilesOptions): Promise<ProjectFileRecord[]> {
+    if (refs.length === 0) {
+      return [];
+    }
     const File = mongoose.models.File as Model<IMongoFile>;
     const query = File.find({
       trashedAt: null,
-      file_id: { $in: fileIds },
-      user: userId,
-      $or: [{ embedded: true }, { 'metadata.searchDestination': true }],
+      $and: [
+        matchProjectFiles(refs),
+        { $or: [{ embedded: true }, { 'metadata.searchDestination': true }] },
+      ],
       context: FileContext.message_attachment,
       // Mongo's null predicate matches explicit null and legacy missing tenant fields.
       tenantId: tenantId != null && tenantId !== '' ? tenantId : null,
@@ -1306,7 +1364,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
        *  bumping it here would make a failed sweep look like a newer writer
        *  and a background harvest would drop its attachment. Same reasoning
        *  as `claimCodeFile`. */
-      { new: true, projection: { deletionAttempts: 1 }, timestamps: false },
+      { returnDocument: 'after', projection: { deletionAttempts: 1 }, timestamps: false },
     ).lean<Pick<IMongoFile, 'deletionAttempts'> | null>();
 
     return file?.deletionAttempts ?? 0;
@@ -1322,6 +1380,16 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
   async function deferExpiredFile(file_id: string, deletionRetryAt: Date): Promise<void> {
     const File = mongoose.models.File as Model<IMongoFile>;
     await File.updateOne({ file_id }, { $max: { deletionRetryAt } }, { timestamps: false }).exec();
+  }
+
+  /** The ids among these that this user uploaded for an agent. */
+  async function getAgentUploadIds(fileIds: string[], userId: string): Promise<string[]> {
+    if (fileIds.length === 0) {
+      return [];
+    }
+    const filter = { file_id: { $in: fileIds }, user: userId, context: FileContext.agents };
+    const files = await getFiles(filter, null, { file_id: 1 });
+    return (files ?? []).map((file) => file.file_id);
   }
 
   /**
@@ -1584,6 +1652,33 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     }
   }
 
+  const ownedBy = (fileIds: string[], owner: FileOwnerScope): QueryFilter<IMongoFile> => ({
+    file_id: { $in: fileIds },
+    user: owner.userId,
+    $and: [{ tenantId: owner.tenantId ?? null }],
+  });
+
+  /**
+   * Files of exactly this user and tenant, by ID. An owner without a tenant gets only files
+   * without one. A missing file is left out of the result, and a failed query throws.
+   */
+  async function getOwnedFiles(
+    fileIds: string[],
+    owner: FileOwnerScope,
+  ): Promise<OwnedFileRecord[]> {
+    if (!fileIds.length) return [];
+    return (await getFiles(ownedBy(fileIds, owner))) ?? [];
+  }
+
+  /** The same files with the text that was read from them when they were uploaded. */
+  async function getOwnedFileContents(
+    fileIds: string[],
+    owner: FileOwnerScope,
+  ): Promise<IMongoFile[]> {
+    if (!fileIds.length) return [];
+    return (await getFiles(ownedBy(fileIds, owner), null, {})) ?? [];
+  }
+
   /**
    * Retrieves user-uploaded execute_code files (not code-generated) by their file IDs.
    * These are files with fileIdentifier metadata but context is NOT execute_code (e.g., agents or message_attachment).
@@ -1671,7 +1766,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
          *  write — bumping `updatedAt` here would make the row look freshly
          *  written to the background harvest's out-of-order guard, which
          *  compares `updatedAt` against the harvest's start time. */
-        { upsert: true, new: true, timestamps: false },
+        { upsert: true, returnDocument: 'after', timestamps: false },
       ).lean<IMongoFile>();
     } catch (error) {
       rethrowCodeFileStorageConflict(error);
@@ -1723,7 +1818,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
           ...fileContentUpdate(fileData),
           $setOnInsert: { embeddingOwnersComplete: true, embeddingOwnersTrackedAt: new Date() },
         },
-        { new: true, upsert: true },
+        { returnDocument: 'after', upsert: true },
       ).lean<IMongoFile>();
     } catch (error) {
       if (generatedOutput) rethrowCodeFileStorageConflict(error);
@@ -1766,7 +1861,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     return File.findOneAndUpdate(
       query,
       { ...update, $unset: { expiresAt: '' } },
-      { new: true, timestamps: writesFileContent(update) },
+      { returnDocument: 'after', timestamps: writesFileContent(update) },
     ).lean<IMongoFile>();
   }
 
@@ -1821,7 +1916,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     return File.findOneAndUpdate(
       { file_id },
       { $set: update, $unset: { expiresAt: '' } },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean<IMongoFile>();
   }
 
@@ -1830,6 +1925,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     const File = mongoose.models.File as Model<IMongoFile>;
     /* Tenant middleware adds its own predicate; it must not replace the snapshot scope. */
     const query: QueryFilter<IMongoFile> = {
+      ...(data.deletionToken && { 'storageOperations.deleting': data.deletionToken }),
       file_id: data.file_id,
       user: data.userId,
       $and: [{ tenantId: data.tenantId ?? null }],
@@ -1915,6 +2011,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
           ]
         : [];
     const query: QueryFilter<IMongoFile> = {
+      ...(data.deletionToken && { 'storageOperations.deleting': data.deletionToken }),
       file_id: data.file_id,
       user: data.userId,
       $and: [{ tenantId: data.tenantId ?? null }],
@@ -1964,7 +2061,8 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
   async function isFileStorageClean(data: FileStorageCleanupParams): Promise<boolean> {
     const File = mongoose.models.File as Model<IMongoFile>;
     const filter = fileStorageCleanupFilter(data);
-    delete filter['storageOperations.deleting'];
+    if (data.deletionToken) filter['storageOperations.deleting'] = data.deletionToken;
+    else delete filter['storageOperations.deleting'];
     if ((await File.exists(filter)) != null) return true;
     if (
       !data.allowMissingFileRecord ||
@@ -2043,7 +2141,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         $addToSet: { 'metadata.embeddedEntities': data.entityId },
         $unset: { expiresAt: '' },
       },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean<IMongoFile>();
   }
 
@@ -2111,7 +2209,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     const scope = user ? { userId: user, tenantId } : undefined;
     /** Usage and temporary-upload cleanup are bookkeeping, not content writes. */
     return File.findOneAndUpdate(fileUsageFilter(file_id, scope), fileUsageUpdate(inc), {
-      new: true,
+      returnDocument: 'after',
       timestamps: false,
     }).lean<IMongoFile>();
   }
@@ -2143,8 +2241,51 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
   }
 
   /**
-   * Removes deleted file ids from the owner's Chat Projects so a project never
-   * keeps a dangling reference, bumping the revision of every project it changes.
+   * Takes the refs `doomed` picks out of each project `filter` finds, with their record of who
+   * added them. A removal names files by id alone, so it only lands at the revision the refs were
+   * read at: by then the id may stand for a file somebody else attached. A project that changed in
+   * between is read again.
+   */
+  async function detachProjectRefs(
+    ChatProject: Model<IChatProjectDocument>,
+    filter: QueryFilter<IChatProjectDocument>,
+    doomed: (ref: ProjectFileRef) => boolean,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < DETACH_ATTEMPTS; attempt++) {
+      const projects = await ChatProject.find(filter)
+        .select('user file_ids contributed contextRevision')
+        .lean<
+          Pick<IChatProject, '_id' | 'user' | 'file_ids' | 'contributed' | 'contextRevision'>[]
+        >();
+      const settled = await Promise.all(
+        projects.map(async (project) => {
+          const ids = projectFileRefs(project)
+            .filter(doomed)
+            .map((ref) => ref.file_id);
+          if (ids.length === 0) {
+            return true;
+          }
+          const result = await ChatProject.updateOne(
+            { _id: project._id, contextRevision: project.contextRevision ?? null },
+            {
+              $pull: { file_ids: { $in: ids }, contributed: { file_id: { $in: ids } } },
+              $inc: { contextRevision: 1 },
+            },
+          );
+          return result.matchedCount > 0;
+        }),
+      );
+      if (settled.every(Boolean)) {
+        return;
+      }
+    }
+    throw new Error('Projects kept changing while deleted files were taken out of them');
+  }
+
+  /**
+   * Removes deleted files from every Chat Project that refers to them, their owner's and those of
+   * others they were added to, so a project never keeps a dangling reference. Bumps the revision
+   * of every project it changes.
    */
   async function detachFilesFromProjects(
     files: { file_id: string; user: { toString(): string }; tenantId?: string | null }[],
@@ -2170,12 +2311,33 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     }
     try {
       await Promise.all(
-        [...idsByScope.values()].map(({ user, tenantId, fileIds }) =>
-          ChatProject.updateMany(
-            { user, $and: [{ tenantId }], file_ids: { $in: fileIds } },
-            { $pull: { file_ids: { $in: fileIds } }, $inc: { contextRevision: 1 } },
-          ),
-        ),
+        [...idsByScope.values()].flatMap(({ user, tenantId, fileIds }) => {
+          const ids = { $in: fileIds };
+          const deleted = new Set(fileIds);
+          return [
+            ChatProject.updateMany(
+              {
+                user,
+                $and: [{ tenantId }],
+                file_ids: ids,
+                'contributed.file_id': { $nin: fileIds },
+              },
+              { $pull: { file_ids: ids }, $inc: { contextRevision: 1 } },
+            ),
+            /** Somebody else's file can carry the same id, so these are told apart one by one. */
+            detachProjectRefs(
+              ChatProject,
+              {
+                $and: [{ tenantId }],
+                $or: [
+                  { user, file_ids: ids, 'contributed.file_id': ids },
+                  { contributed: { $elemMatch: { user, file_id: ids } } },
+                ],
+              },
+              (ref) => ref.user === user && deleted.has(ref.file_id),
+            ),
+          ];
+        }),
       );
     } catch (error) {
       logger.warn('[detachFilesFromProjects] Failed to detach deleted files from projects', error);
@@ -2189,10 +2351,17 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
       return;
     }
     try {
-      await ChatProject.updateMany(
-        { user, 'file_ids.0': { $exists: true } },
-        { $set: { file_ids: [] }, $inc: { contextRevision: 1 } },
-      );
+      await Promise.all([
+        ChatProject.updateMany(
+          { user, 'file_ids.0': { $exists: true }, 'contributed.0': { $exists: false } },
+          { $set: { file_ids: [] }, $inc: { contextRevision: 1 } },
+        ),
+        detachProjectRefs(
+          ChatProject,
+          { $or: [{ user, 'contributed.0': { $exists: true } }, { 'contributed.user': user }] },
+          (ref) => ref.user === user,
+        ),
+      ]);
     } catch (error) {
       logger.warn('[detachAllUserFilesFromProjects] Failed to detach deleted files', error);
     }
@@ -2247,6 +2416,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
         if (!file) throw new Error('Missing file deletion snapshot');
         return {
           file_id: id,
+          deletionToken: file.deletionToken,
           userId: file.user?.toString() ?? options.userId,
           tenantId: file.tenantId,
           updatedAt: file.updatedAt,
@@ -2255,7 +2425,13 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
           embeddedEntities: file.metadata?.embeddedEntities,
         };
       });
-      const deleteQuery = { $or: scopes.map(fileStorageCleanupFilter) };
+      // Storage is released before batch finalization. Only its last successful owner may finish.
+      const deleteQuery = {
+        $or: scopes.map((scope) => ({
+          ...fileStorageCleanupFilter(scope),
+          'storageOperations.deletionReceipt': scope.deletionToken ?? null,
+        })),
+      };
       const candidates = await File.find(deleteQuery)
         .select({ _id: 1, file_id: 1, user: 1, tenantId: 1, trashedAt: 1 })
         .lean<Pick<IMongoFile, '_id' | 'file_id' | 'user' | 'tenantId' | 'trashedAt'>[]>();
@@ -2511,6 +2687,7 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     readResponseArtifacts: (scope, query) => readResponseArtifactCatalog(mongoose, scope, query),
     findFileById,
     getFiles,
+    getAzureFiles,
     listCatalogFiles,
     listFilesPage,
     getProjectFiles,
@@ -2520,8 +2697,14 @@ export function createFileMethods(mongoose: typeof import('mongoose')): ReturnTy
     deferExpiredFile,
     releaseHeldFiles: (limit, options) => releaseHeldFiles(mongoose, { limit, now: options?.now }),
     getToolFilesByIds,
+    getAgentUploadIds,
+    getUsedFileIds: (fileIds, tenantId) => findUsedFileIds(mongoose, fileIds, tenantId ?? null),
+    getChatFileIds: (conversationIds, { userId, tenantId }) =>
+      findChatFileIds(mongoose, conversationIds, { user: userId, tenantId: tenantId ?? null }),
     getCodeGeneratedFiles,
     getUserCodeFiles,
+    getOwnedFiles,
+    getOwnedFileContents,
     getDeferredProvisionFiles,
     claimCodeFile,
     commitCodeFile,

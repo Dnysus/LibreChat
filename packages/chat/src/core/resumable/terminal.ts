@@ -5,7 +5,7 @@ import type { GenerationProtocolVersion } from '../protocol';
 import type { ResumableSubscription } from './subscription';
 import type { ResponsePatcher } from './patches';
 import { GENERATION_PROTOCOL_VERSION, supportsGenerationProtocolV2 } from '../protocol';
-import { keepLocalCodeApprovalMode } from './messages';
+import { hasConcreteConversationId, keepLocalCodeApprovalMode } from './messages';
 import { toStartGenerationError } from './start';
 
 /** One subscription's terminal handling: the attachment, the app around it, and how a pending
@@ -43,6 +43,10 @@ export function clearPendingApprovalForTerminal(
   }
 }
 
+/** Whether the pane created this conversation and no `created` frame has confirmed it. */
+export const isUnconfirmedConversation = ({ run, streamId }: ResumableSubscription): boolean =>
+  run.optimisticStreamIds.has(streamId) && !run.createdStreamIds.has(streamId);
+
 /**
  * A run that ended with no frame to say so, in a conversation the pane created optimistically
  * and whose `created` frame never arrived (a turn too fast to be seen, or a stream that never
@@ -56,8 +60,8 @@ export async function settleOptimisticConversation(
   { sub, host }: TerminalContext,
   conversationId: string,
 ): Promise<boolean> {
-  const { run, streamId } = sub;
-  if (run.createdStreamIds.has(streamId) || !run.optimisticStreamIds.has(streamId)) {
+  const { streamId } = sub;
+  if (!isUnconfirmedConversation(sub)) {
     return true;
   }
   try {
@@ -197,6 +201,14 @@ export async function handoffToReplacement(
     GENERATION_PROTOCOL_VERSION,
   );
   if (sub.startedAsNewConversation) {
+    if (hasConcreteConversationId(conversationId)) {
+      host.pane.updateConversation?.((current) => {
+        if (current == null || hasConcreteConversationId(current.conversationId)) {
+          return current;
+        }
+        return { ...current, conversationId };
+      });
+    }
     host.pane.setGenerationEpoch(
       Constants.NEW_CONVO,
       replacementStatus.createdAt,
@@ -212,6 +224,7 @@ export async function handoffToReplacement(
     replacementStatus.createdAt,
     GENERATION_PROTOCOL_VERSION,
   );
+  host.events.flushPendingDeltas();
   host.events.resetLive(sub.liveSubmission());
   host.events.clearStepMaps();
   run.reconnectAttempt = 0;

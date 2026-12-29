@@ -10,7 +10,7 @@ import {
   AlertDialogContent,
   AlertDialogDescription,
 } from '@librechat/client';
-import type { ReactNode } from 'react';
+import type { ReactNode, RefObject } from 'react';
 import { useEventConnectionUsage } from '~/data-provider/Events';
 import { useLocalize } from '~/hooks';
 
@@ -26,6 +26,7 @@ export default function Confirm({
   action,
   pending,
   error,
+  triggerRef,
   onOpenChange,
   onConfirm,
 }: {
@@ -36,6 +37,8 @@ export default function Confirm({
   action: string;
   pending: boolean;
   error?: string;
+  /** The button that asked, which takes the focus back: no `AlertDialogTrigger` opens this. */
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }) {
@@ -48,7 +51,14 @@ export default function Confirm({
         onOpenChange(next);
       }}
     >
-      <AlertDialogContent className="w-11/12 max-w-md">
+      <AlertDialogContent
+        className="w-11/12 max-w-md"
+        onCloseAutoFocus={(event) => {
+          if (triggerRef == null) return;
+          event.preventDefault();
+          triggerRef.current?.focus();
+        }}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           {(children != null || connection != null) && (
@@ -67,8 +77,8 @@ export default function Confirm({
               {localize('com_ui_cancel')}
             </Button>
           </AlertDialogCancel>
-          {/* A plain Button, not AlertDialogAction, whose own classes replace the destructive
-              fill and which would close the dialog before the request settles. */}
+          {/* A plain Button, not AlertDialogAction, which would close the dialog before the
+              request settles. */}
           <Button
             type="button"
             variant="destructive"

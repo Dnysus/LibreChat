@@ -1,4 +1,5 @@
 import { createElement, useCallback, useContext, useEffect, useRef } from 'react';
+import { request } from 'librechat-data-provider';
 import { atom, useAtomValue, useSetAtom } from 'jotai';
 import { UNSAFE_DataRouterContext, useBlocker } from 'react-router-dom';
 import type { BlockerFunction } from 'react-router-dom';
@@ -9,6 +10,8 @@ type LeaveGuard = (go: () => void, onCancel?: () => void) => void;
 interface GuardEntry {
   id: symbol;
   guard: LeaveGuard;
+  /** Mounted in the active sidebar section, so opening another section drops it. */
+  panel: boolean;
 }
 
 interface RouterBlockerEntry {
@@ -68,6 +71,9 @@ export function useUnloadGuard(active: boolean) {
       return;
     }
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (request.isAuthRedirectInProgress?.()) {
+        return;
+      }
       event.preventDefault();
     };
     window.addEventListener('beforeunload', onBeforeUnload);
@@ -140,9 +146,14 @@ export const leaveGuardAtom = atom<LeaveGuard | null, [LeaveGuardUpdate], void>(
 
 /**
  * Registers an editor's unsaved-changes guard while `active` is true, without clobbering sibling
- * editors. Returns the entry id for `LeaveHistoryGuard` and `useAskOtherLeaveGuards`.
+ * editors. Returns the entry id for `LeaveHistoryGuard` and `useAskOtherLeaveGuards`. An editor
+ * rendered inside a sidebar section passes `panel`, so opening another section asks it too.
  */
-export function useRegisterLeaveGuard(active: boolean, guard: LeaveGuard): symbol {
+export function useRegisterLeaveGuard(
+  active: boolean,
+  guard: LeaveGuard,
+  { panel = false }: { panel?: boolean } = {},
+): symbol {
   const idRef = useRef<symbol>(Symbol('leave-guard'));
   const setStack = useSetAtom(leaveGuardStackAtom);
   useEffect(() => {
@@ -150,9 +161,9 @@ export function useRegisterLeaveGuard(active: boolean, guard: LeaveGuard): symbo
       return;
     }
     const id = idRef.current;
-    setStack((prev) => [...prev.filter((entry) => entry.id !== id), { id, guard }]);
+    setStack((prev) => [...prev.filter((entry) => entry.id !== id), { id, guard, panel }]);
     return () => setStack((prev) => prev.filter((entry) => entry.id !== id));
-  }, [active, guard, setStack]);
+  }, [active, guard, panel, setStack]);
   return idRef.current;
 }
 
@@ -328,5 +339,24 @@ export function useAskBeforeLeaving() {
       }
     },
     [guard],
+  );
+}
+
+/**
+ * Opens another sidebar section at once, or after the question of an unsaved editor inside the
+ * current one, which the switch unmounts. An editor on the page stays open, so it is not asked.
+ */
+export function useAskBeforePanelSwitch() {
+  const stack = useAtomValue(leaveGuardStackAtom);
+  return useCallback(
+    (go: () => void) => {
+      const guard = composeGuards(stack.filter((entry) => entry.panel));
+      if (guard) {
+        guard(go);
+      } else {
+        go();
+      }
+    },
+    [stack],
   );
 }

@@ -1,24 +1,28 @@
 import {
   Constants,
   ContentTypes,
+  A2A_STEP_TOOL,
   isOpaqueReasoning,
   readableReasoning,
+  resolveDisplayToolCall,
 } from 'librechat-data-provider';
 import type { Agents, TAttachment, PartMetadata, StoredContentPart } from 'librechat-data-provider';
 import type { TOptions } from 'i18next';
 import type { SpanOutcome, SpanSummary } from '../../../core/parts/outcome';
 import type { ToolFriendlyNameKey } from '../../../core/parts/toolLabels';
+import type { ArtifactLineKey } from '../../../core/parts/exhibit';
 import {
   getBatchActivityLabelPart,
   getActivityLabelText,
 } from '../../../core/parts/activityLabels';
 import { getToolIconName, getToolMeta, summarizeSpan } from '../../../core/parts/outcome';
-import { CLEANUP_REGEX, INVALID_CITATION_REGEX } from '../../../core/markdown/citations';
+import { withoutArrivingMarkers, withoutMarkers } from '../../../core/markdown/markers';
 import { hasPendingApprovalInPart, hasPendingAuthInPart } from '../../../core/pending';
 import { getToolDisplayLabel, parseToolName } from '../../../core/parts/toolLabels';
 import { boundIntentLabel, getToolCallIntent } from '../../../react/parts/intent';
+import { artifactLine, isArtifactWriter } from '../../../core/parts/exhibit';
+import { firstErrorLine, imageVerdict } from '../../../core/parts/output';
 import { getSubmittedAskAnswer } from '../../../core/parts/questions';
-import { firstErrorLine } from '../../../core/parts/output';
 import { ASK_USER_QUESTION } from '../../../core/ask';
 
 /** How often a live fold's header may repaint. A streamed intent moves the
@@ -34,6 +38,8 @@ export type LiveActivity = {
    *  transition for a genuinely different line. */
   source: string;
   iconNames: string[];
+  /** The call that the line is about, for what it reports outside the content array. */
+  toolCallId?: string;
   /** Set while the newest line is a call still running with no intent of its
    *  own. Code cards name their startup from sandbox events that live outside
    *  the content array; the header reads the same signal for this call rather
@@ -54,6 +60,8 @@ export type LiveActivity = {
 /** Every key a live header can say, so the host's typed `localize` fits. */
 type LiveActivityKey =
   | ToolFriendlyNameKey
+  | ArtifactLineKey
+  | 'com_ui_exhibit_untitled'
   | 'com_ui_completed_function'
   | 'com_ui_preparing_action'
   | 'com_ui_running_action'
@@ -63,10 +71,14 @@ type LiveActivityKey =
   | 'com_ui_background_tasks_checked'
   | 'com_ui_background_tasks_checking'
   | 'com_ui_cancelled'
+  | 'com_ui_image_not_saved'
+  | 'com_ui_image_partial_save'
   | 'com_ui_failed'
   | 'com_ui_failed_subject'
+  | 'com_ui_not_run_subject'
   | 'com_ui_running'
   | 'com_ui_thinking'
+  | 'com_ui_tool_call'
   | 'com_ui_tool_preparing';
 
 type Localize = (phraseKey: LiveActivityKey, options?: TOptions) => string;
@@ -86,7 +98,10 @@ export const getStandardToolCall = (part: StoredContentPart): LiveToolCall | und
     return undefined;
   }
   const toolCall = part[ContentTypes.TOOL_CALL];
-  return toolCall != null && 'args' in toolCall ? (toolCall as LiveToolCall) : undefined;
+  /** A dispatcher call is named and counted as the tool it ran. */
+  return toolCall != null && 'args' in toolCall
+    ? resolveDisplayToolCall(toolCall as LiveToolCall)
+    : undefined;
 };
 
 /**
@@ -130,11 +145,11 @@ function toolCallLine(
   span: SpanSummary,
 ): ToolLine {
   const intent = getToolCallIntent(toolCall.args);
-  const label = getToolDisplayLabel(toolCall.name ?? '', localize, serverNames);
   /** The verdict comes from the resolver the group header uses, so a collapsed
    *  row can never read as a success while the card it hides shows a failure
    *  or a stop — whichever channel reported it. */
   const meta = span.metaOf(part);
+  const label = meta?.label ?? getToolDisplayLabel(toolCall.name ?? '', localize, serverNames);
   if (meta?.cancelled === true) {
     return { text: localize('com_ui_cancelled'), generic: false };
   }
@@ -143,6 +158,14 @@ function toolCallLine(
     const subject = intent ?? label;
     return {
       text: subject ? localize('com_ui_failed_subject', { 0: subject }) : localize('com_ui_failed'),
+      generic: false,
+    };
+  }
+  if (meta?.notRun === true) {
+    return {
+      text: localize('com_ui_not_run_subject', {
+        0: (intent ?? label) || localize('com_ui_tool_call'),
+      }),
       generic: false,
     };
   }
@@ -155,6 +178,12 @@ function toolCallLine(
       ),
       generic: false,
     };
+  }
+  /** Ahead of the preparation line: the arguments are the artifact, so they are the whole wait. */
+  if (isArtifactWriter(toolCall.name)) {
+    const line = artifactLine(toolCall.name, toolCall.args, toolCall.output);
+    const title = line.title ?? localize('com_ui_exhibit_untitled');
+    return { text: intent ?? localize(line.key, { 0: title }), generic: false };
   }
   if (meta?.preparing === true) {
     return {
@@ -179,6 +208,9 @@ function toolCallLine(
   }
   if (!label) {
     return { text: localize('com_ui_running_action'), generic: true };
+  }
+  if (meta?.unreported === true) {
+    return { text: label, generic: true };
   }
   return {
     text: localize(meta?.hasOutput === true ? 'com_ui_completed_function' : 'com_ui_running_var', {
@@ -235,13 +267,8 @@ function lastReasoningSentence(reasoning: string): string | undefined {
     .replace(/^\s*<think>\s*/, '')
     .replace(/\s*<\/think>\s*$/, '');
   /** Anchors sit right after the mark they cite, so they are removed before
-   *  the marks are read. Every anchor opens with a marker character, so a
-   *  thought without one skips both passes. */
-  const tail = (
-    text.search(CLEANUP_REGEX) === -1
-      ? text
-      : text.replace(INVALID_CITATION_REGEX, '').replace(CLEANUP_REGEX, '')
-  ).trimEnd();
+   *  the marks are read. */
+  const tail = withoutMarkers(text).trimEnd();
   if (!tail) {
     return undefined;
   }
@@ -369,7 +396,7 @@ function newestLine(
   preferLabels: boolean,
 ): Pick<
   LiveActivity,
-  'text' | 'source' | 'pendingToolCallId' | 'comboCount' | 'isBackgroundTaskCheck'
+  'text' | 'source' | 'toolCallId' | 'pendingToolCallId' | 'comboCount' | 'isBackgroundTaskCheck'
 > {
   for (let position = parts.length - 1; position >= 0; position -= 1) {
     const part = parts[position];
@@ -416,7 +443,7 @@ function newestLine(
        *  leaving it unnamed would hold a stale call on screen while new prose
        *  piles up behind the disclosure. */
       const value = typeof part.text === 'string' ? part.text : (part.text?.value ?? '');
-      const commentary = preferLabels ? undefined : boundIntentLabel(value);
+      const commentary = preferLabels ? undefined : boundIntentLabel(withoutArrivingMarkers(value));
       if (commentary != null) {
         return { text: commentary, source: `text:${position}`, comboCount: 1 };
       }
@@ -445,6 +472,7 @@ function newestLine(
          *  multiply and reads as a claim about that sentence. */
         comboCount: line.generic ? Math.max(1, span.trailingToolCount) : 1,
         ...(toolCall.name === Constants.CHECK_BACKGROUND_TASK && { isBackgroundTaskCheck: true }),
+        ...(toolCall.id && { toolCallId: toolCall.id }),
         ...(isAwaitingStartup(part, toolCall, span) && { pendingToolCallId: toolCall.id }),
       };
     }
@@ -492,7 +520,8 @@ export function getLiveActivity(
 export type FailedLine = {
   /** The row's own failed label: `Failed: <intent or tool>`. */
   text: string;
-  /** The first line of what the tool returned, with the error prefix removed. */
+  /** The first line of what the tool returned, with the error prefix removed. A remote agent's
+   *  step has none, as on its card: those words are not ours. */
   detail: string;
   iconName: string;
   /** The failure time, if the host recorded it. Detached tasks use settlement, not dispatch. */
@@ -528,13 +557,17 @@ export function getFailedLines(
     const parsed = parseToolName(toolCall.name ?? '', serverNames);
     const subject =
       getToolCallIntent(toolCall.args) ??
+      meta.label ??
       (parsed.mcpServer ? parsed.toolName : getToolDisplayLabel(parsed.raw, localize, serverNames));
     const failedAt =
       toolCall.backgroundTask?.settledAt ??
       (meta.background != null || toolCall.backgrounded ? undefined : toolCall.runStepClosedAt);
     lines.push({
       text: subject ? localize('com_ui_failed_subject', { 0: subject }) : localize('com_ui_failed'),
-      detail: firstErrorLine(toolCall.output),
+      detail:
+        toolCall.name === A2A_STEP_TOOL
+          ? ''
+          : (imageVerdict(toolCall.output, localize) ?? firstErrorLine(toolCall.output)),
       iconName: meta.iconName,
       ...(failedAt != null && { failedAt }),
     });

@@ -1,12 +1,18 @@
 import { randomUUID } from 'node:crypto';
+import { logger } from '@librechat/data-schemas';
 import type { Agents } from 'librechat-data-provider';
 import type { ApprovalPauseOptions } from '~/stream/ApprovalLifecycle';
 import type { GenerationJobManagerClass } from '~/stream';
+import type { TurnContextPin } from '../turnContext/pin';
 import type { GenerationJob } from '~/types/stream';
 import { GenerationJobManager, GenerationAdmissionDeniedError } from '~/stream';
+import { getSafeErrorMetadata } from '~/utils/errors';
+import { getRunTicketId } from '../host/context';
 
 const ACCOUNT_DELETION_ERROR = 'Account deletion is in progress';
 const REMOTE_EXECUTION_ERROR = 'Remote agent execution failed';
+/** Interval between liveness touches while a remote execution is running (stale timeout is 20m). */
+const HEARTBEAT_INTERVAL_MS = 60_000;
 
 export class AgentExecutionAdmissionError extends Error {
   readonly code: 'ACCOUNT_DELETION_IN_PROGRESS' | 'RUN_REPLACED' | 'RUN_ALREADY_ADMITTED';
@@ -30,6 +36,8 @@ export interface AgentExecutionEnrollmentParams {
   retainTerminalPersistence?: true;
   /** Request a rendering outcome captured before transient generation cleanup. */
   captureTerminalOutcome?: true;
+  /** Whether the answer is stored in the conversation. */
+  writesChat?: boolean;
 }
 
 export interface AgentExecutionEnrollmentDeps {
@@ -53,6 +61,8 @@ export class AgentExecutionEnrollment {
   readonly runId: string;
   readonly createdAt: number;
   readonly signal: AbortSignal;
+  /** What the pause of this run kept of its context, for the run that goes on after it. */
+  readonly turnContextPin?: TurnContextPin;
 
   private readonly manager: GenerationJobManagerClass;
   private readonly providerExecutionId: string;
@@ -69,6 +79,11 @@ export class AgentExecutionEnrollment {
   private pendingPause?: string;
   private paused = false;
   private settledTerminalOutcome?: 'complete' | 'error' | 'aborted';
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private heartbeatInFlight = false;
+  private readonly onAbort = (): void => {
+    this.stopHeartbeat();
+  };
 
   /** Rendering outcome only; this is not durable cleanup or journal authority. */
   get terminalOutcome(): 'complete' | 'error' | 'aborted' | undefined {
@@ -108,6 +123,7 @@ export class AgentExecutionEnrollment {
     this.captureTerminalOutcome = options.captureTerminalOutcome;
     this.runId = job.streamId;
     this.createdAt = job.createdAt;
+    this.turnContextPin = job.metadata.turnContextPin;
     this.providerExecutionId = providerExecutionId;
     this.abortController = job.abortController;
     this.attemptController = this.ownerId == null ? undefined : new AbortController();
@@ -118,6 +134,7 @@ export class AgentExecutionEnrollment {
   }
 
   abort(reason?: unknown): void {
+    this.stopHeartbeat();
     if (this.attemptController) {
       this.attemptController.abort(reason);
       if (!this.providerStarted) return;
@@ -132,6 +149,11 @@ export class AgentExecutionEnrollment {
     this.trailingWrites.push(write);
     void write.catch(() => undefined);
     return write;
+  }
+
+  /** Tells open pages that this run writes into its chat, once the chat can show its question. */
+  async announceChat(): Promise<void> {
+    await this.manager.updateMetadata(this.runId, { writesChat: true }, this.createdAt);
   }
 
   async beginProviderExecution(): Promise<void> {
@@ -182,6 +204,7 @@ export class AgentExecutionEnrollment {
         'RUN_REPLACED',
       );
     }
+    this.startHeartbeat();
   }
 
   /** The SDK checkpoint must already be durable; persist its unfinished turn behind the shared barrier. */
@@ -236,6 +259,7 @@ export class AgentExecutionEnrollment {
     }
     if (!published) return false;
     this.pendingPause = action.actionId;
+    this.stopHeartbeat();
     try {
       if (
         !(await this.manager.approvals.ownsPausePersistence(
@@ -261,8 +285,67 @@ export class AgentExecutionEnrollment {
   }
 
   settle(error?: unknown): Promise<AgentExecutionSettlement> {
+    this.stopHeartbeat();
     this.settlement ??= this.settleInternal(error);
     return this.settlement;
+  }
+
+  private startHeartbeat(): void {
+    if (
+      this.heartbeatTimer != null ||
+      this.settlement != null ||
+      this.pendingPause != null ||
+      this.signal.aborted ||
+      typeof this.manager.touchJob !== 'function'
+    ) {
+      return;
+    }
+    this.signal.addEventListener('abort', this.onAbort, { once: true });
+    this.heartbeatTimer = setInterval(() => {
+      this.tickHeartbeat();
+    }, HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer != null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+    this.signal.removeEventListener('abort', this.onAbort);
+  }
+
+  private tickHeartbeat(): void {
+    if (
+      this.heartbeatInFlight ||
+      this.heartbeatTimer == null ||
+      this.settlement != null ||
+      this.pendingPause != null ||
+      this.signal.aborted
+    ) {
+      return;
+    }
+    this.heartbeatInFlight = true;
+    void Promise.resolve()
+      .then(() => this.manager.touchJob(this.runId, this.createdAt))
+      .then(
+        (touched) => {
+          if (touched === false) {
+            this.stopHeartbeat();
+          }
+        },
+        (error) => {
+          if (this.settlement == null && !this.signal.aborted) {
+            logger.warn(
+              '[AgentExecutionEnrollment] Failed to refresh job liveness:',
+              getSafeErrorMetadata(error),
+            );
+          }
+        },
+      )
+      .finally(() => {
+        this.heartbeatInFlight = false;
+      });
   }
 
   trackCompletionWrite(write: () => Promise<void>): void {
@@ -558,6 +641,7 @@ export async function enrollAgentExecution(
       'RUN_ALREADY_ADMITTED',
     );
   let job: GenerationJob;
+  const runTicketId = getRunTicketId();
   try {
     /** The principal predicate replaces the default guard, so admission is one post-commit read
      * and a refused run takes the manager's retire-and-purge path. */
@@ -575,6 +659,8 @@ export async function enrollAgentExecution(
         model: agentId,
         responseMessageId: runId,
         ...(params.retainTerminalPersistence && { terminalPersistenceOwner: 'external' as const }),
+        ...(runTicketId && { runTicketId }),
+        ...(params.writesChat && { writesChat: true as const }),
       },
     });
   } catch (error) {

@@ -1,5 +1,5 @@
-import { redactMessage } from '@librechat/data-schemas';
 import { ToolResultProtectionError } from '@librechat/agents';
+import { redactMessage, shortenErrorText } from '@librechat/data-schemas';
 import {
   ErrorTypes,
   ViolationTypes,
@@ -22,12 +22,24 @@ import {
 import {
   requiresAssistantProtection,
   isAssistantProtectionError,
+  assistantFailureNotice,
 } from '../../protection/assistant';
-import { getSafeErrorText, getSafeErrorMetadata, isOwnedAbortError } from '../../utils/errors';
+import {
+  getSafeErrorText,
+  isOwnedAbortError,
+  getProviderStatus,
+  getSafeErrorMetadata,
+} from '../../utils/errors';
+import { ContentFilterError, getContentFilterError } from '../../middleware/contentFilter';
 import { hasModelBoundContentProtection } from '../../middleware/modelBoundContent';
-import { getContentFilterError } from '../../middleware/contentFilter';
+import { getChatErrorText, getChatFallbackText } from './host';
+import { isCodeApiRateLimitError } from '../../utils/code';
+import { getMCPFailureText } from '../authority/readiness';
 import { traceIdForMessage } from '../../langfuse/trace';
+import { isOutputTruncationError } from '../truncation';
 import { createModelErrorTracker } from './tracker';
+import { getProviderSentence } from './sentence';
+import { getA2AFailure } from '../a2a/errors';
 
 const UPSTREAM_MODEL_ERROR_CODE = 'UPSTREAM_MODEL_ERROR';
 const UPSTREAM_MODEL_ERROR_ORIGIN = 'model_provider';
@@ -45,6 +57,16 @@ function getOutputProtectionFailure(error: unknown): string | undefined {
   }
 }
 
+/** Files the code environment did not take. No model took part, so none may be named for it. */
+function getCodeFilesFailure(error: unknown): string | undefined {
+  if (isCodeApiRateLimitError(error)) {
+    return JSON.stringify({ type: ErrorTypes.CODE_FILES_RATE_LIMITED });
+  }
+  if (error instanceof Error && 'code' in error && error.code === ErrorTypes.CODE_FILES_REFUSED) {
+    return JSON.stringify({ type: ErrorTypes.CODE_FILES_REFUSED });
+  }
+}
+
 function safelyResolveLangChainError(
   error: unknown,
   options: LangChainErrorOptions,
@@ -53,6 +75,16 @@ function safelyResolveLangChainError(
     return resolveLangChainError(error, options);
   } catch {
     return undefined;
+  }
+}
+
+/** An SDK error's `message` may be a hostile accessor, so the read cannot be assumed to work. */
+function hasMessage(error: object): boolean {
+  try {
+    const message = Reflect.get(error, 'message');
+    return typeof message === 'string' && message !== '';
+  } catch {
+    return false;
   }
 }
 
@@ -77,13 +109,22 @@ export interface InternalModelFaultMetadata extends SafeErrorMetadata {
 export interface TerminalRunErrorLogger {
   error(
     message: string,
-    metadata: SafeErrorMetadata | UpstreamModelErrorMetadata | InternalModelFaultMetadata,
+    metadata?: SafeErrorMetadata | UpstreamModelErrorMetadata | InternalModelFaultMetadata,
   ): void;
+}
+
+/** What an ingress adds to its failure's log line; never text of the error itself. */
+export interface TerminalRunErrorDetails {
+  readonly responseId?: string;
+  readonly status?: number;
+  readonly providerCode?: string;
 }
 
 export interface TerminalRunErrorObserver {
   readonly modelCallback: ModelErrorTrackerCallback;
-  readonly log: (error: unknown, signal?: AbortSignal) => void;
+  /** The error a model call of this run failed with, if it is what `error` comes from. */
+  readonly getUpstreamModelError: (error: unknown) => object | null;
+  readonly log: (error: unknown, signal?: AbortSignal, details?: TerminalRunErrorDetails) => void;
   readonly getUserFacingError: (error: unknown, fallback: () => string) => string;
 }
 
@@ -174,11 +215,17 @@ export function createTerminalRunErrorObserver({
   const modelErrorTracker = createModelErrorTracker();
   return Object.freeze({
     modelCallback: modelErrorTracker.callback,
+    getUpstreamModelError: modelErrorTracker.getUpstreamModelError,
     getUserFacingError(error: unknown, fallback: () => string) {
       const upstreamModelError = modelErrorTracker.getUpstreamModelError(error);
       const withheld =
         getOutputProtectionFailure(error) ?? getOutputProtectionFailure(upstreamModelError);
       if (withheld != null) return withheld;
+      const remote = getA2AFailure(error, upstreamModelError);
+      if (remote != null) return remote;
+      if (isOutputTruncationError(error) || isOutputTruncationError(upstreamModelError)) {
+        return JSON.stringify({ type: ErrorTypes.TOOL_CALL_TRUNCATED });
+      }
       if (upstreamModelError == null) {
         return fallback();
       }
@@ -190,32 +237,44 @@ export function createTerminalRunErrorObserver({
       };
       const classifiedError =
         safelyResolveLangChainError(error, langChainOptions) ??
-        safelyResolveLangChainError(upstreamModelError, langChainOptions) ??
+        safelyResolveLangChainError(upstreamModelError, {
+          ...langChainOptions,
+          fromProvider: true,
+        }) ??
         (status == null || status < 400
           ? (resolveModelStreamError(upstreamModelError) ?? resolveModelStreamError(error))
           : undefined);
       if (classifiedError != null) {
-        return classifiedError;
+        return shortenErrorText(classifiedError);
       }
 
       /** Unclassified: the provider's own explanation is the only account of what happened, and a
        *  rejection from a gateway or proxy carries it as the whole point of the 400. The status
        *  headlines it either way, so a deployment withholding provider text loses no taxonomy. */
+      /** The wrapping error speaks only where the model's own says nothing: a body withheld from
+       *  the reader must not come back through the wrapper. */
+      const spoken = hasMessage(upstreamModelError) ? upstreamModelError : error;
       const providerMessage =
         protectionEnabled !== false
           ? undefined
-          : (getProviderErrorMessage(upstreamModelError, maxProviderErrorChars) ??
-            getProviderErrorMessage(error, maxProviderErrorChars));
+          : /** The headline names the status, so the number the library repeats is dropped. */
+            getProviderErrorMessage(
+              spoken,
+              maxProviderErrorChars,
+              status != null ? 'echoed' : undefined,
+            );
       /** `internal` lets the client tell our own fault from a refusal it cannot explain, so it
        *  does not suggest leaving the conversation's files out of a failure they did not cause. */
-      return `${UPSTREAM_MODEL_ERROR_FALLBACK}\n${JSON.stringify({
-        type: ErrorTypes.UPSTREAM_MODEL_ERROR,
-        ...(status != null ? { status } : {}),
-        ...(isInternalModelFault(upstreamModelError, status) ? { internal: true } : {}),
-        ...(providerMessage != null ? { message: providerMessage } : {}),
-      })}`;
+      return shortenErrorText(
+        `${UPSTREAM_MODEL_ERROR_FALLBACK}\n${JSON.stringify({
+          type: ErrorTypes.UPSTREAM_MODEL_ERROR,
+          ...(status != null ? { status } : {}),
+          ...(isInternalModelFault(upstreamModelError, status) ? { internal: true } : {}),
+          ...(providerMessage != null ? { message: providerMessage } : {}),
+        })}`,
+      );
     },
-    log(error: unknown, signal?: AbortSignal) {
+    log(error: unknown, signal?: AbortSignal, details?: TerminalRunErrorDetails) {
       if (isAgentRunCancellation(error, signal)) {
         return;
       }
@@ -226,20 +285,20 @@ export function createTerminalRunErrorObserver({
         getOutputProtectionFailure(error) != null ||
         getOutputProtectionFailure(upstreamModelError) != null
       ) {
-        logger.error(genericMessage, getSafeErrorMetadata(error));
+        logger.error(genericMessage, { ...getSafeErrorMetadata(error), ...details });
         return;
       }
 
       const fault = getInternalModelFaultMetadata(upstreamModelError, responseMessageId);
       if (fault != null) {
-        logger.error(`${source} Model call failed in host code`, fault);
+        logger.error(`${source} Model call failed in host code`, { ...fault, ...details });
         return;
       }
 
-      logger.error(
-        `${source} Upstream model error`,
-        getUpstreamModelErrorMetadata(upstreamModelError, responseMessageId),
-      );
+      logger.error(`${source} Upstream model error`, {
+        ...getUpstreamModelErrorMetadata(upstreamModelError, responseMessageId),
+        ...details,
+      });
     },
   });
 }
@@ -308,6 +367,14 @@ export function hasGenerationContentProtection(appConfig?: GenerationErrorConfig
   );
 }
 
+/** What a run stores when the files attached to it were refused. */
+export function getAttachmentRejectionText(
+  error: Error,
+  appConfig?: GenerationErrorConfig | null,
+): string {
+  return assistantFailureNotice(appConfig ?? undefined) ?? getChatErrorText(error, error.message);
+}
+
 /** User-facing fallback for an Agent chat run that failed outside the provider. */
 export function getUserFacingRequestError(
   baseMessage: string,
@@ -320,11 +387,26 @@ export function getUserFacingRequestError(
   }
   const withheld = getOutputProtectionFailure(error);
   if (withheld != null) return withheld;
-  if (hasGenerationContentProtection(appConfig) || !error?.message) return baseMessage;
+  const remote = getA2AFailure(error);
+  if (remote != null) return remote;
+  if (isOutputTruncationError(error)) {
+    return JSON.stringify({ type: ErrorTypes.TOOL_CALL_TRUNCATED });
+  }
+  const files = getCodeFilesFailure(error);
+  if (files != null) return files;
+  const mcp = getMCPFailureText(error);
+  if (mcp != null) return mcp;
+  if (hasGenerationContentProtection(appConfig) || !error?.message) {
+    return getChatFallbackText(error, baseMessage);
+  }
   const classified = resolveClassifiedProviderError(error, appConfig);
-  if (classified != null) return classified;
-  const message = stripLangChainTroubleshootingUrl(error.message);
-  return message ? `${baseMessage}: ${message}` : baseMessage;
+  if (classified != null) return shortenErrorText(classified);
+  const message = getProviderSentence(
+    stripLangChainTroubleshootingUrl(error.message),
+    getProviderStatus(error),
+  );
+  if (!message) return getChatFallbackText(error, baseMessage);
+  return `${baseMessage}: ${getChatErrorText(error, shortenErrorText(message))}`;
 }
 
 /**
@@ -348,7 +430,8 @@ export function resolveClassifiedProviderError(
  * The error text a failed generation publishes and persists on its error row, under the same rule
  * the run's content error parts follow. Host-authored outcomes keep their wording: a typed
  * `{"type": ...}` payload (redacted, and reduced to its code and numeric fields under a content policy), a LangChain-classified provider failure (with the provider's redacted message as `info` when no
- * content policy is active), or a content policy block.
+ * content policy is active), or a content policy block. A filter's block is the body that a refused
+ * start answers, and says that the run had started, so the chat can word both itself.
  * Any other exception may echo submitted content, so while a content policy is active the turn
  * carries `fallback`; otherwise it carries the message with URLs, credentials (API keys, tokens, auth headers) and email
  * addresses redacted. The exception
@@ -361,9 +444,20 @@ export function getUserFacingGenerationError(
 ): string {
   const withheld = getOutputProtectionFailure(error);
   if (withheld != null) return withheld;
+  const remote = getA2AFailure(error);
+  if (remote != null) return remote;
+  if (isOutputTruncationError(error)) {
+    return JSON.stringify({ type: ErrorTypes.TOOL_CALL_TRUNCATED });
+  }
+  const files = getCodeFilesFailure(error);
+  if (files != null) return files;
+  const mcp = getMCPFailureText(error);
+  if (mcp != null) return mcp;
   const policyError = getContentFilterError(error);
   if (policyError != null) {
-    return policyError.message;
+    return policyError instanceof ContentFilterError
+      ? JSON.stringify({ ...policyError.body, started: true })
+      : policyError.message;
   }
   const message = error instanceof Error ? error.message : undefined;
   const protectionEnabled = hasGenerationContentProtection(appConfig);
@@ -375,11 +469,12 @@ export function getUserFacingGenerationError(
     redactMessage(getSafeErrorText(text)),
   );
   if (classified != null) {
-    return classified;
+    return shortenErrorText(classified);
   }
   if (message == null || protectionEnabled) {
-    return fallback;
+    return getChatFallbackText(error, fallback);
   }
-  const trimmed = message.trim();
-  return trimmed === '' ? fallback : redactMessage(getSafeErrorText(trimmed));
+  const sentence = getProviderSentence(message.trim(), getProviderStatus(error));
+  if (!sentence) return getChatFallbackText(error, fallback);
+  return getChatErrorText(error, shortenErrorText(redactMessage(getSafeErrorText(sentence))));
 }

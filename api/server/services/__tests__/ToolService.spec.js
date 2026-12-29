@@ -14,6 +14,7 @@ const {
   AgentCapabilities,
   defaultAgentCapabilities,
 } = require('librechat-data-provider');
+const { asTurn } = require('../../../test/helpers/turn');
 
 const mockGetEndpointsConfig = jest.fn();
 const mockGetAppConfig = jest.fn();
@@ -73,17 +74,16 @@ jest.mock('~/server/services/Config', () => ({
 
 const mockLoadToolDefinitions = jest.fn();
 const mockGetUserMCPAuthMap = jest.fn();
+const mockReadServerKey = jest.fn();
 const mockCreateRepositoryInstructionSource = jest.fn();
 jest.mock('@librechat/api', () => ({
   ...jest.requireActual('@librechat/api'),
+  openActionMetadata: (...args) => mockOpenActionMetadata(...args),
   createRepositoryInstructionSource: (...args) => {
     mockCreateRepositoryInstructionSource(...args);
     return jest.requireActual('@librechat/api').createRepositoryInstructionSource(...args);
   },
   AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE: 'AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE',
-  isFatalAgentInitializationError: (error, { signal } = {}) =>
-    (signal?.aborted === true && (error === signal.reason || error?.name === 'AbortError')) ||
-    ['AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE', 'resource_recovery_required'].includes(error?.code),
   selectMCPUpstreamTokenProvider: ({
     upstreamTokenProvider,
     upstreamTokenProviderResolver,
@@ -94,6 +94,7 @@ jest.mock('@librechat/api', () => ({
       : (upstreamTokenProvider ?? createSessionProvider()),
   loadToolDefinitions: (...args) => mockLoadToolDefinitions(...args),
   getUserMCPAuthMap: (...args) => mockGetUserMCPAuthMap(...args),
+  createServerKeyReader: () => mockReadServerKey,
   createAuthIdentityContext: ({ user, tenantId }) => ({
     appUserId: user?._id?.toString?.() ?? user?.id,
     openidSubject: user?.openidId,
@@ -118,7 +119,7 @@ jest.mock('~/app/clients/tools/util', () => ({
 const mockLoadActionSets = jest.fn();
 const mockDomainParser = jest.fn();
 const mockLegacyDomainEncode = jest.fn();
-const mockDecryptMetadata = jest.fn();
+const mockOpenActionMetadata = jest.fn();
 const mockCreateActionTool = jest.fn();
 const mockGetServerConfig = jest.fn();
 const mockFlowManager = { getFlowState: jest.fn() };
@@ -146,7 +147,6 @@ jest.mock('~/server/services/Files/Code/process', () => ({
 }));
 jest.mock('../ActionService', () => ({
   loadActionSets: (...args) => mockLoadActionSets(...args),
-  decryptMetadata: (...args) => mockDecryptMetadata(...args),
   createActionTool: (...args) => mockCreateActionTool(...args),
   domainParser: (...args) => mockDomainParser(...args),
   legacyDomainEncode: (...args) => mockLegacyDomainEncode(...args),
@@ -194,7 +194,7 @@ const {
 } = require('../ToolService');
 const { createOnSearchResults } = require('~/server/services/Tools/search');
 const { reinitMCPServer } = require('~/server/services/Tools/mcp');
-const { PENDING_STALE_MS } = require('@librechat/api');
+const { noteMCPLoadFailure, MCPOAuthDeferredError, PENDING_STALE_MS } = require('@librechat/api');
 
 /** Role document shape `checkAccess` reads; all three role-gated tools granted. */
 function buildRole(overrides = {}) {
@@ -242,7 +242,7 @@ describe('ToolService - Action Capability Gating', () => {
     });
     mockLoadToolsUtil.mockResolvedValue({ loadedTools: [], toolContextMap: {} });
     mockLoadActionSets.mockResolvedValue([]);
-    mockDecryptMetadata.mockImplementation(async (metadata) => metadata);
+    mockOpenActionMetadata.mockImplementation(async ({ metadata }) => metadata);
     mockGetMCPServerTools.mockResolvedValue(null);
     mockGetCachedTools.mockResolvedValue(null);
     mockGetUserMCPAuthMap.mockResolvedValue({});
@@ -726,9 +726,10 @@ describe('ToolService - Action Capability Gating', () => {
       expect(callArgs.tools).not.toContain(actionToolName);
     });
 
-    it('dates the web search context by the turn start as upstream without stableContext', async () => {
+    it('puts the local turn date in the web search instructions by default', async () => {
       const capabilities = [AgentCapabilities.tools, AgentCapabilities.web_search];
       const req = createMockReq(capabilities);
+      req.body = { timezone: 'America/Los_Angeles' };
       req.conversationCreatedAt = '2026-08-25T10:00:00.000Z';
       req.turnStartedAt = Date.parse('2026-08-31T06:20:00.000Z');
       mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
@@ -740,12 +741,10 @@ describe('ToolService - Action Capability Gating', () => {
         definitionsOnly: true,
       });
 
-      expect(result.dynamicToolContextMap).toMatchInlineSnapshot(`
-        {
-          "web_search": "# \`web_search\` Runtime Context
-        Conversation Date & Time: 2026-08-31T06:20:00.000Z",
-        }
-      `);
+      expect(result.toolContextMap[Tools.web_search]).toContain(
+        'Current Date: 2026-08-30 (Sunday)',
+      );
+      expect(result.dynamicToolContextMap?.[Tools.web_search]).toBeUndefined();
     });
 
     it('dates the web search context by the conversation start with stableContext', async () => {
@@ -836,7 +835,7 @@ describe('ToolService - Action Capability Gating', () => {
         },
       });
 
-      expect(mockDecryptMetadata).not.toHaveBeenCalled();
+      expect(mockOpenActionMetadata).not.toHaveBeenCalled();
       expect(mockDomainParser).not.toHaveBeenCalled();
     });
 
@@ -870,7 +869,7 @@ describe('ToolService - Action Capability Gating', () => {
           metadata,
         },
       ]);
-      mockDecryptMetadata.mockResolvedValue({
+      mockOpenActionMetadata.mockResolvedValue({
         ...metadata,
         api_key: 'PRIVATE-AUTH',
       });
@@ -898,7 +897,7 @@ describe('ToolService - Action Capability Gating', () => {
         },
       });
 
-      expect(mockDecryptMetadata).toHaveBeenCalledWith(metadata);
+      expect(mockOpenActionMetadata).toHaveBeenCalledWith(expect.objectContaining({ metadata }));
       expect(mockDomainParser).not.toHaveBeenCalled();
     });
 
@@ -960,7 +959,7 @@ describe('ToolService - Action Capability Gating', () => {
         definitionsOnly: true,
       });
 
-      expect(mockDecryptMetadata).not.toHaveBeenCalled();
+      expect(mockOpenActionMetadata).not.toHaveBeenCalled();
     });
 
     it('blocks persisted action metadata before MCP definition initialization', async () => {
@@ -1256,6 +1255,39 @@ describe('ToolService - Action Capability Gating', () => {
       expect(readMCPLoad(findMCPRequestContext(req))).toEqual([
         { server: 'ware house', agentId: 'agent_123', status: 'mcp_configuration_missing' },
       ]);
+    });
+
+    it("refuses a strict run a server's credential stopped, naming the server", async () => {
+      const {
+        resolveMCPStrict,
+        noteMCPLoadFailure,
+        findMCPRequestContext,
+        OpenIDReauthRequiredError,
+      } = jest.requireActual('@librechat/api');
+      const capabilities = [AgentCapabilities.tools];
+      const req = createMockReq(capabilities);
+      req.apiKeyId = 'key-1';
+      req.apiKeyMCPStrict = true;
+      await resolveMCPStrict(req, null, { getAgentApiKeyById: jest.fn() });
+      mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+      mockLoadToolDefinitions.mockImplementationOnce(async () => {
+        const error = new OpenIDReauthRequiredError('Please sign in again');
+        noteMCPLoadFailure(findMCPRequestContext(req), 'warehouse', { error });
+        throw error;
+      });
+
+      await expect(
+        loadAgentTools({
+          req,
+          res: {},
+          agent: { id: 'agent_123', tools: [`run_query${Constants.mcp_delimiter}warehouse`] },
+          definitionsOnly: true,
+        }),
+      ).rejects.toMatchObject({
+        code: 'mcp_reauth_required',
+        status: 400,
+        outcomes: [{ server: 'warehouse', agentId: 'agent_123', status: 'mcp_reauth_required' }],
+      });
     });
 
     it('should filter MCP tool definitions when user lacks MCP server use permission', async () => {
@@ -1584,6 +1616,8 @@ describe('ToolService - Action Capability Gating', () => {
         tool_options: { [mcpTool]: { defer_loading: true } },
       };
 
+      const signInRequired = { availableTools: null, failureReason: 'oauth_required' };
+
       const setUp = (serverConfig) => {
         mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
         mockResolveConfigServers.mockResolvedValue({
@@ -1604,7 +1638,10 @@ describe('ToolService - Action Capability Gating', () => {
             toolDefinitions: fetched ? [{ name: mcpTool }] : [],
             toolRegistry: new Map(),
             hasDeferredTools: fetched != null,
-            mcpResolution: { resolvedToolCount: fetched ? 1 : 0 },
+            mcpResolution: {
+              resolvedToolCount: fetched ? 1 : 0,
+              unloaded: fetched ? [] : [{ server: serverName }],
+            },
           };
         });
         reinitMCPServer.mockImplementation(async ({ returnOnOAuth, oauthStart }) => {
@@ -1612,7 +1649,7 @@ describe('ToolService - Action Capability Gating', () => {
             return { availableTools: ownCatalog };
           }
           await oauthStart('https://auth.example.com/sheets');
-          return { availableTools: null };
+          return signInRequired;
         });
       };
 
@@ -1681,20 +1718,28 @@ describe('ToolService - Action Capability Gating', () => {
         expect(oauthEvents()).toHaveLength(0);
       });
 
-      it('signs in at turn start when the operator declared no catalog', async () => {
-        setUp({ oauthToolCatalog: undefined });
+      it.each([
+        ['the operator declared no catalog', { oauthToolCatalog: undefined }, deferredAgent],
+        [
+          'a selected tool is not deferred',
+          {},
+          { ...deferredAgent, tool_options: { [mcpTool]: { defer_loading: false } } },
+        ],
+      ])('leaves the sign-in to its tool when %s', async (_label, serverConfig, agent) => {
+        setUp(serverConfig);
 
-        await loadAgentTools({
+        const result = await loadAgentTools({
           req: createMockReq(capabilities),
           res: { writableEnded: false },
-          agent: deferredAgent,
+          agent,
           definitionsOnly: true,
         });
 
-        expect(reinitMCPServer).toHaveBeenCalledWith(
-          expect.objectContaining({ serverName, returnOnOAuth: false }),
+        expect(reinitMCPServer).not.toHaveBeenCalledWith(
+          expect.objectContaining({ returnOnOAuth: false }),
         );
-        expect(oauthEvents()).toHaveLength(1);
+        expect(oauthEvents()).toHaveLength(0);
+        expect(result.mcpSignIns).toEqual([{ serverName, attended: expect.any(Object) }]);
       });
 
       it.each([
@@ -1707,7 +1752,7 @@ describe('ToolService - Action Capability Gating', () => {
             return { availableTools: ownCatalog };
           }
           await oauthStart(url);
-          return { availableTools: null };
+          return signInRequired;
         });
 
         /** With its only MCP server unusable the run fails at once, as it did after the wait. */
@@ -1730,24 +1775,153 @@ describe('ToolService - Action Capability Gating', () => {
         expect(mockSendEvent).not.toHaveBeenCalled();
       });
 
-      it.each([
-        ['the server keeps the default prompt', { oauthPrompt: undefined }, deferredAgent],
-        [
-          'a selected tool is not deferred',
-          {},
-          { ...deferredAgent, tool_options: { [mcpTool]: { defer_loading: false } } },
-        ],
-      ])('signs in at turn start when %s', async (_label, serverConfig, agent) => {
-        setUp(serverConfig);
+      it('signs in at turn start when the server keeps the default prompt', async () => {
+        setUp({ oauthPrompt: undefined });
 
         await loadAgentTools({
           req: createMockReq(capabilities),
           res: { writableEnded: false },
-          agent,
+          agent: deferredAgent,
           definitionsOnly: true,
         });
 
         expect(oauthEvents()).toHaveLength(1);
+      });
+    });
+
+    describe('tools that ask for a sign-in', () => {
+      const serverName = 'Sheets';
+      const mcpTool = `read${Constants.mcp_delimiter}${serverName}`;
+      const otherTool = `list${Constants.mcp_delimiter}Drive`;
+      const catalog = {
+        [mcpTool]: { type: 'function', function: { name: mcpTool, parameters: {} } },
+      };
+      const capabilities = [AgentCapabilities.tools];
+      const call = { toolCallId: 'call_1', stepId: 'step_1', runId: 'run_1' };
+      const oauthSteps = () =>
+        mockSendEvent.mock.calls
+          .map(([, event]) => event.data)
+          .filter((data) => data?.stepDetails?.tool_calls?.[0].name.startsWith('oauth'));
+
+      /** The user signs in at the second prompt when `signsIn` is 2, and so on; 0 never does. */
+      const setUp = ({ oauthPrompt, signsIn = 0 } = {}) => {
+        let waits = 0;
+        let connected = false;
+        mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+        mockResolveConfigServers.mockResolvedValue({
+          [serverName]: {
+            type: 'streamable-http',
+            url: 'https://mcp.example.com/sheets',
+            requiresOAuth: true,
+            oauthPrompt,
+          },
+        });
+        mockGetMCPServerTools.mockImplementation(async () => (connected ? catalog : null));
+        mockFlowManager.getFlowState.mockResolvedValue(null);
+        mockLoadToolDefinitions.mockImplementation(async ({ userId, tools }, deps) => {
+          const fetched = tools.includes(mcpTool)
+            ? await deps.getOrFetchMCPServerTools(userId, serverName)
+            : null;
+          const names = tools.filter((name) => name !== mcpTool || fetched);
+          return {
+            toolDefinitions: names.map((name) => ({ name, serverName })),
+            toolRegistry: new Map(names.map((name) => [name, { name, serverName }])),
+            hasDeferredTools: false,
+            mcpResolution: {
+              resolvedToolCount: names.length,
+              unloaded: tools.includes(mcpTool) && !fetched ? [{ server: serverName }] : [],
+            },
+          };
+        });
+        reinitMCPServer.mockImplementation(async (options) => {
+          const { returnOnOAuth, oauthStart, requestScopedConnections } = options;
+          await oauthStart('https://auth.example.com/sheets');
+          if (returnOnOAuth !== false || ++waits !== signsIn) {
+            /** As the real reconnect does, before its result says why it ended. */
+            noteMCPLoadFailure(requestScopedConnections, serverName, {
+              error: new MCPOAuthDeferredError('OAuth flow initiated - return early'),
+            });
+            return { availableTools: null, oauthRequired: true, failureReason: 'oauth_required' };
+          }
+          connected = true;
+          return { success: true, availableTools: catalog };
+        });
+      };
+      const load = (overrides = {}) =>
+        loadAgentTools({
+          req: { ...createMockReq(capabilities), ...overrides.req },
+          res: { writableEnded: false, on: jest.fn() },
+          agent: { id: 'agent_123', tools: overrides.tools ?? [otherTool, mcpTool] },
+          definitionsOnly: true,
+          unattended: overrides.unattended,
+        });
+      const waited = () =>
+        reinitMCPServer.mock.calls.filter(([options]) => options.returnOnOAuth === false).length;
+
+      it('offers none when every server loads', async () => {
+        setUp({ signsIn: 1 });
+        const result = await load();
+        expect(result.mcpSignIns).toEqual([]);
+        expect(result.toolDefinitions.map(({ name }) => name)).toEqual([otherTool, mcpTool]);
+      });
+
+      it('lets an on_use turn start at once, then signs in and loads only that server', async () => {
+        setUp({ oauthPrompt: 'on_use', signsIn: 1 });
+        const result = await load();
+        expect(waited()).toBe(0);
+        expect(oauthSteps()).toHaveLength(0);
+        expect(result.mcpSignIns).toEqual([{ serverName, attended: expect.any(Object) }]);
+
+        const { attended } = result.mcpSignIns[0];
+        await expect(attended.signIn(call)).resolves.toBe('signed_in');
+        expect(oauthSteps()).toEqual([
+          expect.objectContaining({
+            runId: 'run_1',
+            id: `step_oauth_login_${serverName}:oauth:call_1`,
+          }),
+        ]);
+        const { toolDefinitions } = await attended.reload();
+        expect(toolDefinitions.map(({ name }) => name)).toEqual([mcpTool]);
+        expect(mockLoadToolDefinitions.mock.calls.at(-1)[0].tools).toEqual([mcpTool]);
+      });
+
+      it('can ask again after the prompt at the start of the turn went unanswered', async () => {
+        setUp({ signsIn: 2 });
+        const result = await load();
+        expect(waited()).toBe(1);
+        await expect(result.mcpSignIns[0].attended.signIn(call)).resolves.toBe('signed_in');
+        expect(waited()).toBe(2);
+      });
+
+      it('runs an agent whose only server needs a sign-in, with the sign-in tool alone', async () => {
+        setUp();
+        const result = await load({ tools: [mcpTool] });
+        expect(result.toolDefinitions).toEqual([]);
+        expect(result.mcpSignIns).toEqual([{ serverName, attended: expect.any(Object) }]);
+      });
+
+      it.each([
+        ['an API client started', { unattended: true }],
+        ['a schedule started', { req: { ...asTurn({ scheduled: true }) } }],
+      ])('only tells the model about the server in a run %s', async (_label, run) => {
+        setUp({ oauthPrompt: 'on_use' });
+        const result = await load(run);
+        expect(result.mcpSignIns).toEqual([{ serverName }]);
+
+        /** With no other tool to run with, it fails as it did before. */
+        await expect(load({ ...run, tools: [mcpTool] })).rejects.toMatchObject({
+          code: 'AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE',
+        });
+      });
+
+      it('offers none for a server that is down', async () => {
+        setUp();
+        reinitMCPServer.mockResolvedValue({
+          availableTools: null,
+          oauthRequired: false,
+          failureReason: 'initialization_failed',
+        });
+        expect((await load()).mcpSignIns).toEqual([]);
       });
     });
 
@@ -2579,6 +2753,58 @@ describe('ToolService - Action Capability Gating', () => {
       );
     });
 
+    describe('a server that the agent uses with its own key', () => {
+      const serverName = 'files';
+      const slot = `${Constants.mcp_prefix}${serverName}`;
+      const mcpTool = `search${Constants.mcp_delimiter}${serverName}`;
+      const server = {
+        type: 'streamable-http',
+        url: 'https://files.example.com/mcp',
+        customUserVars: { KEY: { title: 'Key', description: 'Key' } },
+      };
+      const load = async () => {
+        const capabilities = [AgentCapabilities.tools, AgentCapabilities.secrets];
+        mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+        mockResolveConfigServers.mockResolvedValue({ [serverName]: server });
+        mockGetUserMCPAuthMap.mockResolvedValue({ [slot]: { KEY: 'made-up-person-key' } });
+        let found;
+        mockLoadToolDefinitions.mockImplementation(async (params, deps) => {
+          found = await deps.getOrFetchMCPServerTools(params.userId, serverName);
+          return { toolDefinitions: [], toolRegistry: new Map(), hasDeferredTools: false };
+        });
+        await loadAgentTools({
+          req: createMockReq(capabilities),
+          res: {},
+          agent: { id: 'agent_keys', tools: [mcpTool], secret_tools: [slot] },
+          definitionsOnly: true,
+        });
+        return found;
+      };
+
+      beforeEach(() => {
+        reinitMCPServer.mockReset().mockResolvedValue({ availableTools: { [mcpTool]: {} } });
+        mockReadServerKey.mockReset();
+      });
+
+      it('is asked for its tools with that key and not with the one of the person', async () => {
+        mockReadServerKey.mockResolvedValue({ KEY: 'made-up-agent-key' });
+        await expect(load()).resolves.toEqual({ [mcpTool]: {} });
+        expect(reinitMCPServer).toHaveBeenCalledWith(
+          expect.objectContaining({
+            serverName,
+            serverConfig: { ...server, agentKey: { agentId: 'agent_keys', allowed: true } },
+            userMCPAuthMap: { [slot]: { KEY: 'made-up-agent-key' } },
+          }),
+        );
+      });
+
+      it('has no tools where the agent has no key, and is not asked for them', async () => {
+        mockReadServerKey.mockRejectedValue(new Error('made-up'));
+        await expect(load()).resolves.toBeNull();
+        expect(reinitMCPServer).not.toHaveBeenCalled();
+      });
+    });
+
     it('resolves request-scoped MCP candidates through the effective registry', async () => {
       const serverName = 'config-server';
       const mcpTool = `search${Constants.mcp_delimiter}${serverName}`;
@@ -2854,6 +3080,100 @@ describe('ToolService - Action Capability Gating', () => {
     const actionToolName = `get_weather${actionDelimiter}api_example_com`;
     const regularTool = Tools.web_search;
 
+    describe('tool preparation', () => {
+      const capabilities = [
+        AgentCapabilities.tools,
+        AgentCapabilities.actions,
+        AgentCapabilities.execute_code,
+        AgentCapabilities.stateful_code_sessions,
+      ];
+      const load = (names, overrides = {}) =>
+        loadToolsForExecution({
+          req: createMockReq(capabilities),
+          res: {},
+          agent: { id: 'agent_123', tools: [Tools.execute_code] },
+          toolNames: [...names, 'lookup'],
+          toolRegistry: new Map([...names, 'lookup'].map((name) => [name, { name }])),
+          ...overrides,
+        });
+
+      beforeEach(() => {
+        mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+        mockLoadToolsUtil.mockImplementation(async ({ tools }) => ({
+          loadedTools: tools.map((name) => ({ name })),
+        }));
+      });
+
+      it.each(['allowed', 'role revoked', 'capability disabled'])(
+        'checks code for a side-by-side agent without shared files (%s)',
+        async (access) => {
+          if (access === 'role revoked') {
+            mockGetRoleByName.mockResolvedValue(buildRole({ RUN_CODE: { USE: false } }));
+          } else if (access === 'capability disabled') {
+            mockGetEndpointsConfig.mockResolvedValue(
+              createEndpointsConfig([AgentCapabilities.tools]),
+            );
+          }
+
+          const result = await load([Tools.execute_code], {
+            agent: { id: 'agent_added', tools: [] },
+            provisionContext: { codeEnvAvailable: true },
+          });
+          const expected = access === 'allowed' ? [Tools.execute_code, 'lookup'] : ['lookup'];
+          expect(result.loadedTools.map((tool) => tool.name)).toEqual(expected);
+        },
+      );
+
+      it.each([
+        'worker',
+        'environment',
+        'role',
+        'missing role',
+        'capabilities',
+        'actions',
+        'loader',
+        'loader without signal',
+      ])('isolates a failed %s lookup', async (stage) => {
+        const error = new Error('https://private/key');
+        const overrides = { signal: new AbortController().signal };
+        const names = [Tools.execute_code, AgentConstants.READ_FILE];
+        if (stage === 'worker')
+          mockResolveCodeExecutionWorkspaceContext.mockRejectedValueOnce(error);
+        if (stage === 'environment') {
+          overrides.agent = {
+            id: 'agent_123',
+            tools: [Tools.execute_code],
+            stateful_code_sessions: true,
+            code_environment_id: 'private',
+          };
+        }
+        if (stage === 'role') mockGetRoleByName.mockRejectedValueOnce(error);
+        if (stage === 'missing role') mockGetRoleByName.mockResolvedValueOnce(null);
+        if (stage === 'capabilities') {
+          mockGetEndpointsConfig.mockRejectedValueOnce(error);
+          names.push(actionToolName);
+        }
+        if (stage === 'actions') {
+          names.splice(0, names.length, actionToolName);
+          mockLoadActionSets.mockRejectedValueOnce(error);
+        }
+        if (stage.startsWith('loader')) {
+          if (stage === 'loader without signal') delete overrides.signal;
+          names.splice(0, names.length, 'broken');
+          mockLoadToolsUtil.mockImplementation(async ({ tools }) => {
+            if (tools.includes('broken')) throw new DOMException('Worker timeout', 'AbortError');
+            return { loadedTools: tools.map((name) => ({ name })) };
+          });
+        }
+        const result = await load(names, overrides);
+        expect(result.loadedTools.map((t) => t.name)).toEqual(['lookup']);
+        for (const name of names) {
+          expect(result.unavailable?.get(name)).toMatch(/not run/i);
+          expect(result.unavailable.get(name)).not.toContain('private');
+        }
+      });
+    });
+
     it('threads the owning job epoch into web-search attachment callbacks', async () => {
       const capabilities = [AgentCapabilities.tools, AgentCapabilities.web_search];
       const req = createMockReq(capabilities);
@@ -2871,6 +3191,52 @@ describe('ToolService - Action Capability Gating', () => {
       });
 
       expect(createOnSearchResults).toHaveBeenCalledWith(res, 'conversation-1', 1234);
+    });
+
+    it('hands a sign-in tool to the caller instead of looking it up on the server', async () => {
+      const capabilities = [AgentCapabilities.tools, AgentCapabilities.web_search];
+      mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+      const { registerMCPSignInTools } = require('@librechat/api');
+      const { toolRegistry } = registerMCPSignInTools({
+        signIns: [{ serverName: 'Sheets' }],
+        toolDefinitions: [{ name: regularTool }],
+      });
+      const signIn = `sign_in${Constants.mcp_delimiter}Sheets`;
+
+      const result = await loadToolsForExecution({
+        req: createMockReq(capabilities),
+        res: {},
+        agent: { id: 'agent_123', tools: [regularTool] },
+        toolNames: [signIn, regularTool],
+        toolRegistry,
+        actionsEnabled: false,
+      });
+
+      expect([...result.mcpSignIns.keys()]).toEqual([signIn]);
+      expect(mockLoadToolsUtil).toHaveBeenCalledWith(
+        expect.objectContaining({ tools: [regularTool] }),
+      );
+    });
+
+    it.each([
+      ['not in the registry', new Map([['note_mcp_alpha', { name: 'note_mcp_alpha' }]])],
+      ['requested without a registry', undefined],
+    ])('looks up no server for an MCP tool that is %s', async (_label, toolRegistry) => {
+      const capabilities = [AgentCapabilities.tools];
+      mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+
+      const result = await loadToolsForExecution({
+        req: createMockReq(capabilities),
+        res: {},
+        agent: { id: 'agent_123', tools: ['note_mcp_beta'] },
+        toolNames: ['note_mcp_beta'],
+        toolRegistry,
+        actionsEnabled: false,
+      });
+
+      expect(result.loadedTools).toEqual([]);
+      expect([...result.mcpRefused]).toEqual(['note_mcp_beta']);
+      expect(mockLoadToolsUtil).not.toHaveBeenCalled();
     });
 
     it('does not load code execution tools that were not registered for the agent', async () => {
@@ -3526,13 +3892,10 @@ describe('ToolService - Action Capability Gating', () => {
       });
 
       it('still requires a workspace selection when the conversation runs on attached machines', async () => {
-        await expect(
-          loadFor(createDecisionReq('attached'), [AgentConstants.SKILL_TOOL]),
-        ).rejects.toMatchObject({
-          name: 'CodeWorkspaceSelectionError',
-          reason: 'required',
-          code: ErrorTypes.CODE_WORKSPACE_UNAVAILABLE,
-        });
+        const result = await loadFor(createDecisionReq('attached'), [AgentConstants.SKILL_TOOL]);
+        expect(result.unavailable.get(AgentConstants.SKILL_TOOL)).toContain(
+          'Choose an attached workspace',
+        );
       });
     });
 
@@ -3569,6 +3932,7 @@ describe('ToolService - Action Capability Gating', () => {
             code_environment_id: 'personal-machine',
           },
           toolNames: [AgentConstants.SKILL_TOOL, 'lookup_mcp_example'],
+          toolRegistry: new Map([['lookup_mcp_example', { name: 'lookup_mcp_example' }]]),
         });
 
         expect(result.configurable.codeExecutionContext).toMatchObject({
@@ -4063,34 +4427,32 @@ describe('ToolService - Action Capability Gating', () => {
         raw_spec: '{}',
         oauth_client_secret: 'encrypted-value',
       };
+      const { encodeActionDomainName } = jest.requireActual('@librechat/api');
+      const name = `get_weather${actionDelimiter}${encodeActionDomainName(metadata.domain)}`;
       mockLoadActionSets.mockResolvedValue([
         {
           action_id: 'action_private_auth',
           metadata,
         },
       ]);
-      mockDecryptMetadata.mockResolvedValue({
+      mockOpenActionMetadata.mockResolvedValue({
         ...metadata,
         oauth_client_secret: 'PRIVATE-OAUTH',
       });
 
-      await expect(
-        loadToolsForExecution({
-          req,
-          res: {},
-          agent: { id: 'agent_123' },
-          toolNames: [actionToolName],
-          actionsEnabled: true,
-        }),
-      ).rejects.toMatchObject({
-        code: 'content_filter_block',
-        body: {
-          source: 'action_metadata',
-          field: 'oauth_client_secret',
-        },
+      const result = await loadToolsForExecution({
+        req,
+        res: {},
+        agent: { id: 'agent_123' },
+        toolNames: [name],
+        actionsEnabled: true,
       });
+      expect(result.loadedTools).toEqual([]);
+      expect(result.unavailable.get(name)).toBe(
+        'The action did not pass the required checks. This tool was not run.',
+      );
 
-      expect(mockDecryptMetadata).toHaveBeenCalledWith(metadata);
+      expect(mockOpenActionMetadata).toHaveBeenCalledWith(expect.objectContaining({ metadata }));
       expect(mockDomainParser).not.toHaveBeenCalled();
       expect(mockCreateActionTool).not.toHaveBeenCalled();
     });
@@ -4369,7 +4731,7 @@ describe('ToolService - Action Capability Gating', () => {
       // the bug in production.
       mockDomainParser.mockResolvedValue(ENCODED_DOMAIN);
       mockLegacyDomainEncode.mockReturnValue(LEGACY_ENCODED_DOMAIN);
-      mockDecryptMetadata.mockImplementation(async (metadata) => metadata);
+      mockOpenActionMetadata.mockImplementation(async ({ metadata }) => metadata);
       mockCreateActionTool.mockImplementation(async ({ name, requestBuilder }) => ({
         name,
         // Surface the request builder identity on the returned tool so
@@ -4421,6 +4783,37 @@ describe('ToolService - Action Capability Gating', () => {
       expect(mockCreateActionTool).toHaveBeenCalledTimes(2);
       expectBothActionsResolved(mockCreateActionTool.mock.calls);
     });
+
+    it.each([
+      ['loadAgentTools', (params) => loadAgentTools({ ...params, definitionsOnly: false })],
+      [
+        'loadToolsForExecution',
+        (params) =>
+          loadToolsForExecution({
+            ...params,
+            toolNames: params.agent.tools,
+            actionsEnabled: true,
+          }),
+      ],
+    ])(
+      '%s hands librechat.yaml its own allowed domains, not a stored list',
+      async (_name, load) => {
+        mockLoadActionSets.mockResolvedValue([actionA]);
+        const capabilities = [AgentCapabilities.tools, AgentCapabilities.actions];
+        const req = createMockReq(capabilities);
+        req.config.actions = { allowedDomains: [SHARED_DOMAIN] };
+        req.config.config = { actions: { allowedDomains: ['yaml.example.com'] } };
+        mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+
+        await load({ req, res: {}, agent: { id: 'agent_collision', tools: [toolNameA] } });
+
+        expect(mockCreateActionTool).toHaveBeenCalledTimes(1);
+        expect(mockCreateActionTool.mock.calls[0][0]).toMatchObject({
+          allowedDomains: [SHARED_DOMAIN],
+          operatorDomains: ['yaml.example.com'],
+        });
+      },
+    );
 
     it('loadAgentTools starts every action domain check before any resolves and keeps tool order', async () => {
       mockLoadActionSets.mockResolvedValue([actionA, actionB]);
@@ -4485,6 +4878,57 @@ describe('ToolService - Action Capability Gating', () => {
       expectBothActionsResolved(mockCreateActionTool.mock.calls);
     });
 
+    it.each([
+      'same host',
+      'other host',
+      'other host with invalid spec',
+      'schema conversion',
+      'only healthy requested',
+    ])('keeps an independent action after failed inspection (%s)', async (scenario) => {
+      const { encodeActionDomainName } = jest.requireActual('@librechat/api');
+      const other = scenario.startsWith('other host');
+      const first = structuredClone(actionA);
+      if (scenario.endsWith('invalid spec')) first.metadata.raw_spec = '{';
+      if (scenario === 'schema conversion') {
+        const spec = JSON.parse(first.metadata.raw_spec);
+        spec.paths['/echo'].parameters = {};
+        first.metadata.raw_spec = JSON.stringify(spec);
+      }
+      const second = other
+        ? {
+            ...actionB,
+            metadata: {
+              domain: 'https://other.example.com',
+              raw_spec: buildSpec('echoMessage', '/items').replaceAll(
+                SHARED_DOMAIN,
+                'https://other.example.com',
+              ),
+            },
+          }
+        : actionB;
+      const encode = (domain) => encodeActionDomainName(domain).replaceAll('---', '_');
+      const failed = `echoMessage${actionDelimiter}${encode(SHARED_DOMAIN)}`;
+      const healthy = `${other ? 'echoMessage' : 'listItems'}${actionDelimiter}${encode(second.metadata.domain)}`;
+      mockDomainParser.mockImplementation(async (domain) => encode(domain));
+      mockLoadActionSets.mockResolvedValue([first, second]);
+      mockOpenActionMetadata.mockImplementation(async ({ metadata }) => {
+        if (scenario !== 'schema conversion' && metadata.raw_spec === first.metadata.raw_spec)
+          throw new Error('/private/key');
+        return metadata;
+      });
+      const both = scenario !== 'only healthy requested';
+      const result = await loadToolsForExecution({
+        req: createMockReq([AgentCapabilities.actions]),
+        res: {},
+        agent: { id: 'agent_collision', actions: ['ref_action_action_a', 'ref_action_action_b'] },
+        toolNames: both ? [failed, healthy] : [healthy],
+        actionsEnabled: true,
+      });
+      expect(result.loadedTools.map((tool) => tool.name)).toEqual([healthy]);
+      if (both) expect(result.unavailable.get(failed)).toMatch(/not run/i);
+      expect(result.unavailable?.get(healthy)).toBeUndefined();
+    });
+
     it('loadToolsForExecution resolves both actions when they share a hostname', async () => {
       mockLoadActionSets.mockResolvedValue([actionA, actionB]);
       const req = createMockReq([AgentCapabilities.actions]);
@@ -4526,6 +4970,31 @@ describe('ToolService - Action Capability Gating', () => {
         expect(mockCreateActionTool.mock.calls[0][0].unattended).toBe(unattended);
       },
     );
+
+    it('gives code the action functions that the registry holds for it', async () => {
+      mockLoadActionSets.mockResolvedValue([actionA, actionB]);
+      const capabilities = [
+        AgentCapabilities.tools,
+        AgentCapabilities.actions,
+        AgentCapabilities.programmatic_tools,
+        AgentCapabilities.execute_code,
+      ];
+      mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+
+      const result = await loadToolsForExecution({
+        req: createMockReq(capabilities),
+        res: {},
+        agent: { id: 'agent_collision', tools: [Tools.execute_code, toolNameA] },
+        toolNames: [Constants.BASH_PROGRAMMATIC_TOOL_CALLING],
+        toolRegistry: new Map([
+          [toolNameA, { name: toolNameA, allowed_callers: ['code_execution'] }],
+        ]),
+        actionsEnabled: true,
+      });
+
+      expect([...result.configurable.ptcToolMap.keys()]).toEqual([toolNameA]);
+      expect(mockCreateActionTool).toHaveBeenCalledTimes(1);
+    });
 
     it('loadAgentTools resolves legacy-format tool names via the legacy encoding branch', async () => {
       // Agents whose tool names predate the current domain encoding store
@@ -4934,6 +5403,87 @@ describe('ToolService - Action Capability Gating', () => {
           definitionsOnly: true,
         }),
       ).rejects.toThrow();
+    });
+  });
+
+  describe('loadToolsForExecution: legacy action agents with InitializedAgent tools: []', () => {
+    it('loads unreferenced legacy actions using toolNames when InitializedAgent.tools is empty', async () => {
+      const capabilities = [AgentCapabilities.actions];
+      mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+      const encodedDomain = Buffer.from('api.weather.com').toString('base64').substring(0, 10);
+      const legacyToolName = `getWeather${actionDelimiter}${encodedDomain}`;
+      const rawSpec = JSON.stringify({
+        openapi: '3.1.0',
+        info: { title: 'Weather API', version: '1.0.0' },
+        servers: [{ url: 'https://api.weather.com' }],
+        paths: {
+          '/weather': {
+            get: { operationId: 'getWeather', responses: { 200: { description: 'ok' } } },
+          },
+        },
+      });
+      mockLoadActionSets.mockResolvedValue([
+        {
+          action_id: 'act_legacy_exec',
+          agent_id: 'agent_legacy_exec',
+          metadata: { domain: 'api.weather.com', raw_spec: rawSpec, auth: { type: 'none' } },
+        },
+      ]);
+      mockOpenActionMetadata.mockImplementation(async (action) => action?.metadata);
+      mockDomainParser.mockResolvedValue(encodedDomain);
+      mockLegacyDomainEncode.mockReturnValue(encodedDomain);
+      const createdTool = { name: legacyToolName };
+      mockCreateActionTool.mockResolvedValue(createdTool);
+
+      const result = await loadToolsForExecution({
+        req: createMockReq(capabilities),
+        res: {},
+        agent: { id: 'agent_legacy_exec', tools: [], actions: undefined },
+        toolNames: [legacyToolName],
+        actionsEnabled: true,
+      });
+
+      expect(mockLoadActionSets).toHaveBeenCalledWith({ agentId: 'agent_legacy_exec' });
+      expect(result.loadedTools).toContain(createdTool);
+    });
+
+    it('loads unreferenced legacy short-domain actions when model calls normalized underscore tool names', async () => {
+      const capabilities = [AgentCapabilities.actions];
+      mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+      const normalizedToolName = `get${actionDelimiter}wttr_in`;
+      const rawSpec = JSON.stringify({
+        openapi: '3.1.0',
+        info: { title: 'Wttr API', version: '1.0.0' },
+        servers: [{ url: 'https://wttr.in' }],
+        paths: {
+          '/': {
+            get: { operationId: 'get', responses: { 200: { description: 'ok' } } },
+          },
+        },
+      });
+      mockLoadActionSets.mockResolvedValue([
+        {
+          action_id: 'act_short_exec',
+          agent_id: 'agent_short_exec',
+          metadata: { domain: 'wttr.in', raw_spec: rawSpec, auth: { type: 'none' } },
+        },
+      ]);
+      mockOpenActionMetadata.mockImplementation(async (action) => action?.metadata);
+      mockDomainParser.mockResolvedValue('wttr---in');
+      mockLegacyDomainEncode.mockReturnValue('wttr---in');
+      const createdTool = { name: normalizedToolName };
+      mockCreateActionTool.mockResolvedValue(createdTool);
+
+      const result = await loadToolsForExecution({
+        req: createMockReq(capabilities),
+        res: {},
+        agent: { id: 'agent_short_exec', tools: [], actions: undefined },
+        toolNames: [normalizedToolName],
+        actionsEnabled: true,
+      });
+
+      expect(mockLoadActionSets).toHaveBeenCalledWith({ agentId: 'agent_short_exec' });
+      expect(result.loadedTools).toContain(createdTool);
     });
   });
 });

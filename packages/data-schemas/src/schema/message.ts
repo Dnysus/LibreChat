@@ -1,6 +1,8 @@
 import mongoose, { Schema } from 'mongoose';
 import type { IMessage } from '~/types/message';
-import { agentFadingContextDefinition } from './fading';
+import { agentA2AContextDefinition, agentFadingContextDefinition } from './fading';
+import { shortenStoredErrors } from '~/utils/requestErrors';
+import { contextEntrySchema } from './context';
 
 const messageSchema: Schema<IMessage> = new Schema(
   {
@@ -60,9 +62,15 @@ const messageSchema: Schema<IMessage> = new Schema(
     summary: {
       type: String,
     },
+    chatCompletionReceipt: { type: mongoose.Schema.Types.Mixed, select: false },
     privateText: { type: String, select: false },
+    responseFileReplay: { type: String, select: false },
     privacyRevision: { type: String },
     privateTextTokens: { type: [String], select: false, default: undefined },
+    /** Server-written only (`saveMessage` metadata, `setMessageContextAnchor`); may hold memory
+     *  text, so both stay out of ordinary reads, shares and forks. */
+    contextUpdates: { type: [contextEntrySchema], select: false, default: undefined },
+    contextAnchor: { type: [contextEntrySchema], select: false, default: undefined },
     isCreatedByUser: {
       type: Boolean,
       required: true,
@@ -159,6 +167,8 @@ const messageSchema: Schema<IMessage> = new Schema(
       default: undefined,
       meiliIndex: true,
     },
+    /** Server-written by `saveMessage`; encrypted reasoning, so it stays out of every ordinary read. */
+    providerItems: { type: Schema.Types.Mixed, select: false },
     /* frontend components */
     iconURL: {
       type: String,
@@ -349,6 +359,7 @@ const messageSchema: Schema<IMessage> = new Schema(
         calibrationRatio: { type: Number },
         encoding: { type: String },
         ...agentFadingContextDefinition,
+        a2a: agentA2AContextDefinition,
       },
       _id: false,
       default: undefined,
@@ -379,6 +390,13 @@ const messageSchema: Schema<IMessage> = new Schema(
      * count), so they are not duplicated into the stored `text`.
      */
     quotes: { type: [String], default: undefined },
+    /** What plugins told the model along with this message. Only the server writes it. */
+    pluginContext: {
+      type: [{ _id: false, plugin: String, text: String, isStart: Boolean }],
+      default: undefined,
+    },
+    /** The area of an image this user turn asks to change: the source file and the shapes. */
+    imageEdit: { type: mongoose.Schema.Types.Mixed },
     /** Request-scoped reasoning selection used for this user turn. */
     reasoningOverride: {
       type: {
@@ -495,5 +513,8 @@ messageSchema.index({ _meiliIndex: 1, isTemporary: 1, expiredAt: 1 });
 
 // Tenant and owner are equality prefixes of the session event page.
 messageSchema.index({ conversationId: 1, user: 1, tenantId: 1, createdAt: -1, _id: -1 });
+
+/** Stored request errors read back in their short form. */
+messageSchema.post(['find', 'findOne'], shortenStoredErrors);
 
 export default messageSchema;

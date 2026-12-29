@@ -1,8 +1,11 @@
 const { maxWorkers, workerIdleMemoryLimit } = require('../config/jest.workers.cjs');
+const swcTransformer = require.resolve('../config/jest.swc.cjs');
 
 const esModules = [
+  '@a2a-js/sdk',
   'mongodb',
   '@librechat/agents',
+  '@librechat/code',
   'openid-client',
   'oauth4webapi',
   'jose',
@@ -14,6 +17,8 @@ const esModules = [
   'uuid',
   'sse\\.js',
   'sanitize-html',
+  'css-what',
+  'parse5',
   'htmlparser2',
   'domhandler',
   'domelementtype',
@@ -34,6 +39,7 @@ module.exports = {
     './test/jestSetup.js',
     './test/__mocks__/logger.js',
     require.resolve('../config/jest.setup.mongo.cjs'),
+    require.resolve('../config/jest.setup.loopback.cjs'),
   ],
   moduleNameMapper: {
     '~/(.*)': '<rootDir>/$1',
@@ -42,16 +48,7 @@ module.exports = {
     '^openid-client$': '<rootDir>/test/__mocks__/openid-client.js',
   },
   transform: {
-    '\\.[cm]?[jt]sx?$': [
-      'babel-jest',
-      {
-        plugins: ['@babel/plugin-transform-dynamic-import'],
-        presets: [
-          ['@babel/preset-env', { targets: { node: 'current' } }],
-          '@babel/preset-typescript',
-        ],
-      },
-    ],
+    '\\.[cm]?[jt]sx?$': swcTransformer,
   },
-  transformIgnorePatterns: [`/node_modules/(?!(${esModules})/).*/`],
+  transformIgnorePatterns: [`/node_modules/(?!.*/node_modules/)(?!(${esModules})/).*/`],
 };

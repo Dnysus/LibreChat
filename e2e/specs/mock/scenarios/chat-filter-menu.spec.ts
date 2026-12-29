@@ -9,10 +9,10 @@ import {
   selectMockEndpoint,
   sendMessage,
 } from '../helpers';
+import { closeContext, expect, test } from '../fixtures';
 import { deleteConversations, withMongo } from '../db';
 import { getE2EUser } from '../../../setup/user';
 import cleanupUser from '../../../setup/cleanupUser';
-import { expect, test } from '../fixtures';
 
 test.describe.configure({ timeout: 120_000 });
 
@@ -63,8 +63,8 @@ async function createProject(page: Page, name: string): Promise<string> {
   await page.goto('/projects', { timeout: 10000 });
   await page.getByRole('button', { name: 'New project' }).first().click();
   const dialog = page.getByRole('dialog');
-  await dialog.getByRole('textbox', { name: 'Project name' }).fill(name);
-  await dialog.getByRole('button', { name: 'Create project' }).click();
+  await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(name);
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByRole('heading', { name })).toBeVisible();
   const projectId = new URL(page.url()).pathname.split('/projects/')[1];
   expect(projectId).toBeTruthy();
@@ -157,17 +157,12 @@ test.describe('chat list properties menu', () => {
     await trigger(page).focus();
     await page.keyboard.press('Enter');
     await expect(menu(page)).toBeVisible();
-    await expect(page.getByTestId('chat-filter-show')).toBeVisible();
-    await expect(page.getByTestId('chat-filter-sort')).toBeVisible();
-
-    const filterRow = page.getByTestId('chat-filter-facets');
-    for (let i = 0; i < 6; i++) {
-      if (await filterRow.evaluate((node) => node === document.activeElement)) {
-        break;
-      }
+    /** The first row takes the focus once the menu is open. A key pressed before that is lost. */
+    await expect(page.getByTestId('chat-filter-show')).toBeFocused();
+    for (const row of ['chat-filter-sort', 'chat-filter-facets']) {
       await page.keyboard.press('ArrowDown');
+      await expect(page.getByTestId(row)).toBeFocused();
     }
-    await expect(filterRow).toBeFocused();
     await page.keyboard.press('ArrowRight');
     await expect(
       page
@@ -384,6 +379,9 @@ test.describe('chat list properties menu', () => {
     if (!sidebarWaitsForConfig) {
       await openEndpointFacet();
       await expect(endpoints.first()).toHaveAttribute('aria-disabled', 'true');
+      /* A disabled row needs a forced click, which would not wait for the opening menu to stand
+       * still and could land on the next row. The hover waits for that. */
+      await endpoints.first().hover();
       await endpoints.first().click({ force: true });
       await expect(endpoints.first()).toHaveAttribute('aria-checked', 'false');
 
@@ -571,7 +569,7 @@ test.describe('chat list properties menu', () => {
       await expect(trigger(page)).toHaveAttribute('aria-label', 'Filter and sort chats');
       await expect(trigger(page)).toHaveAttribute('aria-pressed', 'false');
     } finally {
-      await context.close().catch(() => undefined);
+      await closeContext(context).catch(() => undefined);
       await cleanupUser(user);
     }
   });
@@ -747,7 +745,7 @@ test.describe('chat list properties menu', () => {
 
       expect(tagRequests).toBe(settledRequests);
     } finally {
-      await context.close().catch(() => undefined);
+      await closeContext(context).catch(() => undefined);
       await cleanupUser(user);
       await withMongo((db) => db.collection('roles').deleteOne({ name: roleName }));
     }

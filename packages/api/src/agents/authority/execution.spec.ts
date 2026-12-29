@@ -11,6 +11,7 @@ import {
   narrowGrantedTools,
   collectApprovedToolCalls,
   withoutServers,
+  omittedSignInServers,
   bindRunGrantInvocation,
 } from './execution';
 import { SCHEDULE_TOOL_NOT_ALLOWED } from '~/schedules/authorization/subject';
@@ -286,12 +287,21 @@ it('refuses an unselected child and a changed transport binding', async () => {
   await expect(f.invocation('stranger').authorize(input)).rejects.toMatchObject({
     failure: { reason: 'tool_policy_denied' },
   });
-  await expect(
-    f.invocation().authorize({
-      ...input,
-      serverConfig: { type: 'streamable-http', url: 'https://other.example/mcp' },
-    }),
-  ).rejects.toMatchObject({ failure: { reason: 'binding_mismatch' } });
+  const withheld = jest.fn();
+  const run = (await f.factory.resolve(f.identity, 'invoke', { withheld }))!;
+  const changed = {
+    ...input,
+    serverConfig: { type: 'streamable-http' as const, url: 'https://other.example/mcp' },
+  };
+  const invocation = run.bind('root', 'query');
+  await expect(invocation.authorize({ ...changed, readiness: true })).rejects.toMatchObject({
+    failure: { reason: 'binding_mismatch' },
+  });
+  expect(withheld).not.toHaveBeenCalled();
+  await expect(invocation.authorize(changed)).rejects.toMatchObject({
+    failure: { reason: 'binding_mismatch' },
+  });
+  expect(withheld).toHaveBeenCalledWith('binding_mismatch');
 });
 
 it('fences revocation and expiry that land during catalog loading', async () => {
@@ -482,6 +492,38 @@ it('lets a run use the other tools its owner allowed, and code tools only with c
   expect(await decide(builds.execution, 'create_agent')).toEqual(refused);
   expect(await decide(builds.execution, 'update_agent')).toEqual(refused);
   expect(await decide(f.execution, 'get_agent')).toEqual(refused);
+
+  // So does the marker of the artifact tools.
+  const reads = await executionFixture('invoke', readTool, undefined, {
+    tools: ['artifact_tools', 'web_search'],
+    allowTools: ['artifact_tools'],
+  });
+  for (const name of ['read_artifact', 'list_artifacts', 'inspect_artifact', 'artifact_guide']) {
+    expect(await decide(reads.execution, name)).toEqual({});
+    expect(await decide(f.execution, name)).toEqual(refused);
+  }
+  expect(await decide(reads.execution, 'create_artifact')).toEqual(refused);
+  expect(await decide(reads.execution, 'update_artifact')).toEqual(refused);
+
+  // And that of the schedule tools. Whether the run holds those that write is decided before
+  // (`resolveRunApproval`).
+  const schedules = await executionFixture('invoke', readTool, undefined, {
+    tools: ['schedule', 'web_search'],
+    allowTools: ['schedule'],
+  });
+  for (const name of ['list_schedules', 'create_schedule', 'cancel_schedule']) {
+    expect(await decide(schedules.execution, name)).toEqual({});
+    expect(await decide(f.execution, name)).toEqual(refused);
+  }
+
+  const events = await executionFixture('invoke', readTool, undefined, {
+    tools: ['subscribe', 'web_search'],
+    allowTools: ['subscribe'],
+  });
+  for (const name of ['find_subscriptions', 'subscribe', 'unsubscribe']) {
+    expect(await decide(events.execution, name)).toEqual({});
+    expect(await decide(schedules.execution, name)).toEqual(refused);
+  }
 
   const without = await executionFixture('invoke', readTool, undefined, {
     tools: ['execute_code', 'web_search'],
@@ -1117,6 +1159,32 @@ describe('the tools a run loads under a grant', () => {
     expect(narrowGrantedTools(other, 'root', ['query_mcp_warehouse'])).toEqual([
       'query_mcp_warehouse',
     ]);
+  });
+
+  it('names the skipped servers an agent would need its owner to sign in for', async () => {
+    const without = {
+      skip: ['warehouse', 'notes'],
+      servers: ['warehouse', 'notes'],
+      signIn: ['warehouse'],
+    };
+    const bare = {};
+    const none = await executionFixture();
+    (none.storage.readRunGrant as jest.Mock).mockResolvedValueOnce(null);
+    await none.factory.attach(getMCPRequestContext(bare)!, none.identity, 'invoke', false, {
+      without,
+    });
+    const on = (req: object, ...keys: string[]) => omittedSignInServers(req, 'root', keys);
+    expect(on(bare, 'query_mcp_warehouse', 'search_mcp_notes')).toEqual(['warehouse']);
+    expect(on(bare, 'search_mcp_notes', 'web_search')).toEqual([]);
+    expect(on({}, 'query_mcp_warehouse')).toEqual([]);
+    // A server whose tools the owner left out of the grant is not mentioned.
+    const fixture = await executionFixture('invoke', readTool, undefined, { offered: ['export'] });
+    const req = {};
+    await fixture.factory.attach(getMCPRequestContext(req)!, fixture.identity, 'invoke', false, {
+      without,
+    });
+    expect(on(req, 'query_mcp_warehouse')).toEqual(['warehouse']);
+    expect(on(req, 'export_mcp_warehouse')).toEqual([]);
   });
 
   it('drops every key on a skipped server, by its name and by its normalized name', () => {

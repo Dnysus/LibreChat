@@ -75,6 +75,7 @@ export { createStreamServices } from './createStreamServices';
 export type { StreamServicesConfig, StreamServices } from './createStreamServices';
 export { filterPersistableAbortContent, hasPersistableAbortContent } from './abortContent';
 export { getJoblessStatus } from './jobless';
+export { createExpiryReasonWriter } from './expiry';
 export { getGenerationElapsedMs } from './elapsed';
 export {
   SSE_KEEPALIVE_FRAME,
@@ -112,9 +113,22 @@ export type { GenerationSettledSource, GenerationSettledWaitOptions } from './se
 
 export type { GenerationSettlementState } from './interfaces/IJobStore';
 
-export { buildGenerationStartedResponse, partialAssistantFields } from './metadata';
+export { ownsGeneration, partialAssistantFields, buildGenerationStartedResponse } from './metadata';
 
 export { createChatFinalization } from './chatFinalization';
+export {
+  isGenerationJobLost,
+  isRedisOutage,
+  isRedisStreamInterrupted,
+  REDIS_STREAM_INTERRUPTED,
+} from './redisOutage';
 
-export { activateReplay, createReplayWriter, projectAssistantPendingAction } from './replay';
+export {
+  activateReplay,
+  attachReplayStream,
+  closeReconnectableStream,
+  createReplayWriter,
+  projectAssistantPendingAction,
+} from './replay';
 export { createApiGenerationStorage } from './storage';
+export { canSendAttachment } from './delivery';

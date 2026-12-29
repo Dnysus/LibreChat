@@ -9,6 +9,8 @@ const discoveryFields = new Set([
   'inspectionFailed',
   'requiresOAuth',
   'updatedAt',
+  /** Display-only owner fallback, resolved per list request; not connection configuration. */
+  'owner_contact',
 ]);
 
 export function getMCPConnectKey(
@@ -19,6 +21,11 @@ export function getMCPConnectKey(
     Object.entries(server ?? {}).filter(([key]) => !discoveryFields.has(key)),
   );
   return JSON.stringify([owner, configuration]);
+}
+
+/** Whose connections these are, which fences the results of another sign-in. */
+export function getMCPOwner(user?: { id?: string; tenantId?: string }): string {
+  return JSON.stringify([user?.id, user?.tenantId]);
 }
 
 /** Only relevant operation evidence may influence presentation; observations remain untouched. */

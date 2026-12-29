@@ -1,22 +1,32 @@
 import { createHash } from 'node:crypto';
 import jwt, { type JwtPayload } from 'jsonwebtoken';
-import { PermissionBits, PrincipalType, ResourceType } from 'librechat-data-provider';
-import { ResourceCapabilityMap, logger, runAsSystem, tenantStorage } from '@librechat/data-schemas';
+import { ResourceType, PrincipalType, PermissionBits } from 'librechat-data-provider';
+import {
+  logger,
+  runAsSystem,
+  escapeRegExp,
+  tenantStorage,
+  matchStoredURL,
+  ResourceCapabilityMap,
+} from '@librechat/data-schemas';
+import type { IAgent, IUser, StoredBlobFile, SystemCapability } from '@librechat/data-schemas';
 import type { IRouter, Request, Response, NextFunction, RequestHandler } from 'express';
-import type { IAgent, SystemCapability } from '@librechat/data-schemas';
 import type { QueryFilter, ProjectionType, Types } from 'mongoose';
 import type { TokenIssuance, TwoFactorAccount, TwoFactorTokenCredential } from '~/auth/twoFactor';
+import type { AzureImage, AzureImageAccess } from '~/cdn/azure-images';
+import type { FileViewer, ReadableFile } from '~/files/access';
 import {
   isTokenRetired,
   isTwoFactorEnrollmentRequired,
   TOKEN_RETIREMENT_FIELDS,
 } from '~/auth/twoFactor';
-import { getAuthorizingCredential } from '~/auth/gates';
+import { AUTH_USER_DELETION_FENCE_FIELD, isAuthUserDeletionFenced } from '~/auth/userDocCache';
+import { getAuthorizingCredential, isAnonymousViewer } from '~/auth/gates';
 
 const MAX_URL_LENGTH = 2048;
 const OBJECT_ID_PATTERN = /^[0-9a-f]{24}$/i;
 const AGENT_AVATAR_PATTERN = /^agent-(.+)-avatar-\d+\.[^/]+$/;
-const IMAGE_USER_PROJECTION = `role tenantId idOnTheSource avatar provider twoFactorEnabled ${TOKEN_RETIREMENT_FIELDS}`;
+const IMAGE_USER_PROJECTION = `role tenantId idOnTheSource avatar provider twoFactorEnabled ${TOKEN_RETIREMENT_FIELDS} ${AUTH_USER_DELETION_FENCE_FIELD}`;
 
 type Principal = {
   principalType: PrincipalType;
@@ -26,12 +36,13 @@ type Principal = {
 type ImageUser = Pick<
   TwoFactorAccount,
   'provider' | 'twoFactorEnabled' | 'twoFactorEnrolledAt' | 'credentialsChangedAt'
-> & {
-  role?: string | null;
-  tenantId?: string;
-  idOnTheSource?: string | null;
-  avatar?: string | null;
-};
+> &
+  Pick<IUser, 'agentTriggerDeletionStartedAt'> & {
+    role?: string | null;
+    tenantId?: string;
+    idOnTheSource?: string | null;
+    avatar?: string | null;
+  };
 
 type ImagePath = {
   ownerId: string;
@@ -52,17 +63,22 @@ type OpenIdCookieAuthResult =
 
 export interface ImageAuthorizationDeps {
   isTrashedImagePath?: (ownerId: string, paths: string[]) => Promise<boolean>;
-  /** Another URL recorded for the same image, such as a blob in a private Azure container. */
-  getStoredImageURL?: (ownerId: string, filename: string) => Promise<string | undefined>;
+  /** The private Azure blobs an image path can name; empty for every other storage. */
+  getAzureImages?: (ownerId: string, filename: string) => Promise<AzureImage[]>;
+  /** The owner's file records stored at one of these blob URLs. */
+  getAzureFiles?: (ownerId: string, urls: string[]) => Promise<StoredBlobFile[]>;
+  /** The rule file downloads apply, so an image is no easier to read than its file. */
+  canReadFile?: (viewer: FileViewer, file: ReadableFile) => Promise<boolean>;
   parseCookies: (cookieHeader: string) => Record<string, string | undefined>;
   isOpenIdReuseEnabled: () => boolean;
+  isBanned: (id: string) => Promise<boolean>;
   getBasePath: () => string;
   findSession: (query: { userId: string; refreshToken: string }) => Promise<unknown | null>;
   getUserById: (userId: string, select: string) => Promise<ImageUser | null>;
   getAgent: (
     query: QueryFilter<IAgent>,
     projection?: ProjectionType<IAgent>,
-  ) => Promise<Pick<IAgent, '_id'> | null>;
+  ) => Promise<Pick<IAgent, '_id' | 'avatar'> | null>;
   getImageConfig?: (params: { userId: string; user: ImageUser }) => Promise<{
     secureImageLinks?: boolean;
   }>;
@@ -96,16 +112,12 @@ type ImageRequest = Request & {
   };
 };
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function parseImagePath(originalUrl: string, basePath: string): ImagePath | null {
-  if (!originalUrl || originalUrl.length > MAX_URL_LENGTH || originalUrl.includes('\0')) {
+  const rawPath = originalUrl.split(/[?#]/, 1)[0];
+  if (!rawPath || rawPath.length > MAX_URL_LENGTH) {
     return null;
   }
 
-  const rawPath = originalUrl.split(/[?#]/, 1)[0];
   let decodedPath: string;
   try {
     decodedPath = decodeURIComponent(rawPath);
@@ -219,7 +231,7 @@ async function authenticateRequest(
   deps: ImageAuthorizationDeps,
 ): Promise<ImageAuthResult> {
   const cookieHeader = req.headers.cookie;
-  if (!cookieHeader) {
+  if (!cookieHeader || isAnonymousViewer(req)) {
     return { status: 'missing' };
   }
 
@@ -273,33 +285,64 @@ async function loadPrincipals(
   });
 }
 
-async function getStoredAliases(
-  imagePath: ImagePath,
+const findStoredBlob = (images: AzureImage[], stored?: string | null): string | undefined =>
+  images.find((image) => stored != null && matchStoredURL(image.url).test(stored))?.blob;
+
+/** Runs a read as the viewer, so it sees the records any other request of theirs would. */
+const runAsViewer = <T>(viewerId: string, viewer: ImageUser, read: () => Promise<T>): Promise<T> =>
+  viewer.tenantId
+    ? tenantStorage.run({ tenantId: viewer.tenantId, userId: viewerId }, read)
+    : runAsSystem(read);
+
+/** The blob a file record of the path's owner names, when the viewer may read that file. */
+async function findReadableBlob(
+  images: AzureImage[],
+  ownerId: string,
+  viewerId: string,
+  viewer: ImageUser,
   deps: ImageAuthorizationDeps,
-): Promise<string[]> {
-  const url = await deps.getStoredImageURL?.(imagePath.ownerId, imagePath.filename);
-  return url ? [url, `${url}?manual=false`, `${url}?manual=true`] : [];
+): Promise<string | undefined> {
+  const { getAzureFiles, canReadFile } = deps;
+  if (!getAzureFiles || !canReadFile) {
+    return undefined;
+  }
+  return runAsViewer(viewerId, viewer, async () => {
+    const files = await getAzureFiles(
+      ownerId,
+      images.map(({ url }) => url),
+    );
+    const reader = { id: viewerId, role: viewer.role ?? undefined, tenantId: viewer.tenantId };
+    for (const file of files) {
+      if (await canReadFile(reader, file)) {
+        return findStoredBlob(images, file.filepath);
+      }
+    }
+    return undefined;
+  });
+}
+
+function findAvatarAgent(
+  imagePath: ImagePath,
+  paths: string[],
+  images: AzureImage[],
+  deps: ImageAuthorizationDeps,
+): Promise<Pick<IAgent, '_id' | 'avatar'> | null> {
+  return deps.getAgent(
+    {
+      id: imagePath.agentId,
+      'avatar.filepath': { $in: [...paths, ...images.map(({ url }) => matchStoredURL(url))] },
+    },
+    { _id: 1, 'avatar.filepath': 1 },
+  );
 }
 
 async function canViewAgentAvatar(
-  imagePath: ImagePath,
-  paths: string[],
+  agent: Pick<IAgent, '_id'>,
   viewerId: string | undefined,
   viewer: ImageUser | null,
   owner: ImageUser,
   deps: ImageAuthorizationDeps,
 ): Promise<boolean> {
-  const agent = await deps.getAgent(
-    {
-      id: imagePath.agentId,
-      'avatar.filepath': { $in: paths },
-    },
-    { _id: 1 },
-  );
-  if (!agent) {
-    return false;
-  }
-
   const publicPrincipal: Principal[] = [{ principalType: PrincipalType.PUBLIC }];
   if (!viewerId) {
     return deps.hasPermission(publicPrincipal, ResourceType.AGENT, agent._id, PermissionBits.VIEW);
@@ -350,7 +393,7 @@ async function resolveImageConfig(
 
 function isStoredUserAvatar(
   imagePath: ImagePath,
-  aliases: string[],
+  images: AzureImage[],
   owner: ImageUser,
   deps: ImageAuthorizationDeps,
 ): boolean {
@@ -361,7 +404,22 @@ function isStoredUserAvatar(
     parseImagePath(owner.avatar, deps.getBasePath()) ?? parseImagePath(owner.avatar, '');
   return storedAvatar
     ? storedAvatar.canonicalPath === imagePath.canonicalPath
-    : aliases.includes(owner.avatar);
+    : findStoredBlob(images, owner.avatar) != null;
+}
+
+/** Leaves the Azure handler a blob to stream, or the answer for a request that may not have one. */
+function getAzureAccess(
+  blob: string | undefined,
+  allowed: boolean,
+  auth: ImageAuthResult,
+): AzureImageAccess {
+  if (blob != null) {
+    return { blob };
+  }
+  if (allowed) {
+    return { status: 404 };
+  }
+  return { status: auth.status === 'missing' ? 401 : 403 };
 }
 
 function denyRequest(res: Response, auth: ImageAuthResult): void {
@@ -420,7 +478,8 @@ export function createImageAuthorizationMiddleware(
     next: NextFunction,
   ): Promise<void> {
     try {
-      const imagePath = parseImagePath(req.originalUrl, deps.getBasePath());
+      const imagePath =
+        parseImagePath(req.originalUrl, deps.getBasePath()) ?? parseImagePath(req.originalUrl, '');
       if (!imagePath) {
         if (options.secureImageLinks === false) {
           // Public assets may live outside owner directories. Only forward a path
@@ -457,14 +516,17 @@ export function createImageAuthorizationMiddleware(
 
       const paths = getStoredPathCandidates(imagePath);
       const basePath = deps.getBasePath();
-      const [owner, trashed] = await runAsSystem(() =>
-        Promise.all([
-          readUser(imagePath.ownerId),
-          deps.isTrashedImagePath?.(
-            imagePath.ownerId,
-            basePath ? [...paths, ...paths.map((path) => basePath + path)] : paths,
-          ),
-        ]),
+      const imagesPromise = deps.getAzureImages?.(imagePath.ownerId, imagePath.filename);
+      const isTrashed = async (): Promise<boolean | undefined> => {
+        if (!deps.isTrashedImagePath) {
+          return undefined;
+        }
+        const localPaths = basePath ? [...paths, ...paths.map((path) => basePath + path)] : paths;
+        const urls = (await imagesPromise)?.map(({ url }) => url) ?? [];
+        return deps.isTrashedImagePath(imagePath.ownerId, [...localPaths, ...urls]);
+      };
+      const [owner, trashed, images = []] = await runAsSystem(() =>
+        Promise.all([readUser(imagePath.ownerId), isTrashed(), imagesPromise]),
       );
       if (trashed) {
         res.sendStatus(404);
@@ -501,53 +563,93 @@ export function createImageAuthorizationMiddleware(
             loadImageConfig,
           )
         : await runAsSystem(loadImageConfig);
-      if (!imageConfig.secureImageLinks) {
+      const { secureImageLinks } = imageConfig;
+      // Open links cover local files only: a private container's blob always needs a grant.
+      if (!secureImageLinks && images.length === 0) {
         next();
         return;
       }
 
-      // Static serving must receive the same single-decoded pathname that was authorized.
-      req.url = imagePath.canonicalPath.slice('/images'.length);
-      res.locals.privateImageCache = true;
+      if (secureImageLinks) {
+        // Static serving must receive the same single-decoded pathname that was authorized.
+        req.url = imagePath.canonicalPath.slice('/images'.length);
+        res.locals.privateImageCache = true;
+      }
       let auth = await authPromise;
       let viewer: ImageUser | null = null;
       if (auth.status === 'authenticated') {
         const { userId } = auth;
-        viewer = userId === imagePath.ownerId ? owner : await readUser(userId);
-        if (
-          !viewer ||
-          (bearerId && bearer?.tenantId !== viewer.tenantId) ||
-          isTokenRetired(auth, viewer) ||
-          isTwoFactorEnrollmentRequired(viewer)
+        // Bearer sign-in already checked the account. A cookie may only establish a viewer here.
+        const [account, blocked] = await Promise.all([
+          userId === imagePath.ownerId ? owner : readUser(userId),
+          bearerId
+            ? false
+            : deps.isBanned(userId).catch(() => {
+                logger.warn('[imageAuthorization] Account check unavailable');
+                return true;
+              }),
+        ]);
+        if (blocked || (account && isAuthUserDeletionFenced(account))) {
+          auth = { status: 'missing' };
+        } else if (
+          !account ||
+          (bearerId && bearer?.tenantId !== account.tenantId) ||
+          isTokenRetired(auth, account) ||
+          isTwoFactorEnrollmentRequired(account)
         ) {
           auth = { status: 'invalid' };
-          viewer = null;
+        } else {
+          viewer = account;
         }
       }
       const viewerId = auth.status === 'authenticated' ? auth.userId : undefined;
-      if (viewerId === imagePath.ownerId) {
+      const isOwner = viewerId === imagePath.ownerId;
+      if (isOwner && images.length === 0) {
         next();
         return;
       }
 
-      const authorizeSpecialAvatar = async (): Promise<boolean> => {
-        const aliases = await getStoredAliases(imagePath, deps);
+      let allowed = isOwner;
+      let blob: string | undefined;
+      if (viewerId && viewer && images.length > 0) {
+        blob = await findReadableBlob(images, imagePath.ownerId, viewerId, viewer, deps);
+        allowed ||= blob != null;
+      }
+
+      const authorizeSpecialAvatar = async (): Promise<void> => {
         if (imagePath.agentId) {
-          const stored = [...paths, ...aliases];
-          return canViewAgentAvatar(imagePath, stored, viewerId, viewer, owner, deps);
+          const agent = await findAvatarAgent(imagePath, paths, images, deps);
+          if (
+            agent &&
+            (isOwner || (await canViewAgentAvatar(agent, viewerId, viewer, owner, deps)))
+          ) {
+            allowed = true;
+            blob = findStoredBlob(images, agent.avatar?.filepath);
+          }
+          return;
         }
-        if (isStoredUserAvatar(imagePath, aliases, owner, deps)) {
-          return viewer != null && viewer.tenantId === owner.tenantId;
+        if (
+          viewer != null &&
+          viewer.tenantId === owner.tenantId &&
+          isStoredUserAvatar(imagePath, images, owner, deps)
+        ) {
+          allowed = true;
+          blob = findStoredBlob(images, owner.avatar);
         }
-        return false;
       };
-      const allowed = owner.tenantId
-        ? await tenantStorage.run(
-            { tenantId: owner.tenantId, userId: viewerId ?? imagePath.ownerId },
-            authorizeSpecialAvatar,
-          )
-        : await runAsSystem(authorizeSpecialAvatar);
-      if (allowed) {
+      if (blob == null) {
+        await (owner.tenantId
+          ? tenantStorage.run(
+              { tenantId: owner.tenantId, userId: viewerId ?? imagePath.ownerId },
+              authorizeSpecialAvatar,
+            )
+          : runAsSystem(authorizeSpecialAvatar));
+      }
+
+      if (images.length > 0) {
+        res.locals.azureImage = getAzureAccess(blob, allowed, auth);
+      }
+      if (allowed || !secureImageLinks) {
         next();
         return;
       }

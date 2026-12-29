@@ -21,9 +21,12 @@ import {
   usePullRequestConnectionQuery,
   useConnectPullRequestAccountMutation,
   useDisconnectPullRequestAccountMutation,
+  useSignInOpen,
   watchPullRequestSignIn,
   pullRequestSignInSession,
 } from '~/data-provider';
+import { CompactStatusDot } from '~/components/MCP/MCPServerStatusIcon';
+import { Blank, Line, Picture } from './Place';
 import { useLocalize } from '~/hooks';
 import { cn } from '~/utils';
 
@@ -46,7 +49,7 @@ const UNNAMED_PROVIDER: (typeof PROVIDERS)[PullRequestProvider] = {
  * Whether focus went with a removed button: to the page, or to the dialog holding the row, where
  * a dialog's focus trap puts it.
  */
-function focusLost(anchor: Element | null | undefined): boolean {
+export function focusLost(anchor: Element | null | undefined): boolean {
   const active = document.activeElement;
   return (
     active == null ||
@@ -65,12 +68,20 @@ const DEFAULT_CONNECT_FLOW_SECONDS = 10 * 60;
  * configured: the status, and a single action to connect or disconnect it. The action button is
  * swapped as the state changes, so focus is carried over to whichever button replaces it.
  */
-export default function ConnectedAccounts({ compact = false }: { compact?: boolean }) {
+export default function ConnectedAccounts({
+  compact = false,
+  connectedOnly = false,
+}: {
+  compact?: boolean;
+  /** Lists a connected account only, where another row offers connecting. */
+  connectedOnly?: boolean;
+}) {
   const localize = useLocalize();
   const rowId = useId();
   const { data: startupConfig } = useGetStartupConfig();
   const queryClient = useQueryClient();
   const status = usePullRequestConnectionQuery();
+  const signingIn = useSignInOpen('pulls');
   const connectMutation = useConnectPullRequestAccountMutation();
   const disconnectMutation = useDisconnectPullRequestAccountMutation();
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -138,12 +149,15 @@ export default function ConnectedAccounts({ compact = false }: { compact?: boole
   /** The startup config only until the status loads: after that a grant whose app is gone may
    *  belong to any provider, so the row names it only as an account. */
   const provider = status.data != null ? status.data.provider : startupConfig?.pullRequestsConnect;
-  if (!revocable && (provider == null || status.data?.configured === false)) {
+  if (!revocable && (connectedOnly || provider == null || status.data?.configured === false)) {
     return null;
   }
 
   const { Icon, name: nameKey } = provider != null ? PROVIDERS[provider] : UNNAMED_PROVIDER;
   const name = localize(nameKey);
+  const account = status.data?.account;
+  const login = account?.login ?? account?.name;
+  const expired = status.data?.expired === true;
   const labelId = `${rowId}-label`;
   const descriptionId = `${rowId}-description`;
 
@@ -240,7 +254,15 @@ export default function ConnectedAccounts({ compact = false }: { compact?: boole
   let action = <Skeleton className="h-8 w-24 rounded-lg" aria-hidden="true" />;
 
   const statusError = (
-    <Chip tone="error" leading={<StatusDot className="bg-status-error" />}>
+    <Chip
+      tone="error"
+      leading={
+        <CompactStatusDot
+          isInitializing={false}
+          serverStatus={{ connectionState: 'error', requiresOAuth: false }}
+        />
+      }
+    >
       {localize('com_ui_pr_account_status_error')}
     </Chip>
   );
@@ -267,18 +289,30 @@ export default function ConnectedAccounts({ compact = false }: { compact?: boole
     );
   } else if (status.data?.connected === true) {
     statusContent = unused ? (
-      <Chip tone="neutral" leading={<StatusDot className="bg-status-neutral" />}>
+      <Chip
+        tone="neutral"
+        leading={
+          <CompactStatusDot
+            isInitializing={false}
+            serverStatus={{ connectionState: 'disconnected', requiresOAuth: false }}
+          />
+        }
+      >
         {localize('com_ui_pr_account_not_in_use')}
       </Chip>
     ) : (
-      <Chip tone="success" leading={<StatusDot className="bg-status-success" />}>
+      <Chip
+        tone="success"
+        leading={
+          <CompactStatusDot
+            isInitializing={false}
+            serverStatus={{ connectionState: 'connected', requiresOAuth: false }}
+          />
+        }
+      >
         {localize('com_ui_pr_account_connected')}
       </Chip>
     );
-    /** A compact row shows a chip only when something is off. */
-    if (compact && !unused) {
-      statusContent = <span className="sr-only">{localize('com_ui_pr_account_connected')}</span>;
-    }
     action = (
       <OGDialogTrigger asChild>
         <Button
@@ -295,21 +329,28 @@ export default function ConnectedAccounts({ compact = false }: { compact?: boole
   } else if (status.data != null) {
     /** No badge for the resting state; the status region still announces it. */
     statusContent = <span className="sr-only">{localize('com_ui_pr_account_not_connected')}</span>;
+    let ariaLabel: string | undefined = localize('com_ui_pr_account_connect_aria', { 0: name });
+    let label = localize('com_ui_pr_account_connect');
+    if (signingIn) {
+      ariaLabel = undefined;
+      label = localize('com_ui_integrations_start_again');
+    } else if (expired) {
+      ariaLabel = localize('com_ui_integrations_account_reconnect_aria', { 0: login ?? name });
+      label = localize('com_ui_integrations_account_reconnect');
+    }
     action = (
       <Button
         ref={bindAction}
         type="button"
-        variant="submit"
+        variant={signingIn ? 'outline' : 'submit'}
         size="sm"
-        aria-label={localize('com_ui_pr_account_connect_aria', { 0: name })}
+        aria-label={ariaLabel}
         aria-busy={connectMutation.isLoading}
         aria-disabled={connectMutation.isLoading}
         onClick={connect}
       >
         {connectMutation.isLoading && <Spinner className="size-4" aria-hidden="true" />}
-        {localize(
-          connectMutation.isLoading ? 'com_ui_pr_account_connecting' : 'com_ui_pr_account_connect',
-        )}
+        {connectMutation.isLoading ? localize('com_ui_pr_account_connecting') : label}
       </Button>
     );
   }
@@ -317,6 +358,47 @@ export default function ConnectedAccounts({ compact = false }: { compact?: boole
   if (status.isError && revocable) {
     statusContent = statusError;
   }
+
+  /** The row in the provider's own window: the account itself, or its empty place. */
+  const line = () => {
+    const known = login ?? localize('com_ui_integrations_connected_to', { 0: name });
+    const tile = (
+      <span
+        className="bg-surface-tertiary text-text-primary flex size-8 shrink-0 items-center justify-center rounded-full"
+        aria-hidden="true"
+      >
+        <Icon className="size-4" />
+      </span>
+    );
+    const picture = (dim: boolean) =>
+      login != null ? <Picture name={login} avatar={account?.avatar} dim={dim} /> : tile;
+    if (revocable) {
+      let note = unused ? localize('com_ui_pr_account_not_in_use') : undefined;
+      if (status.isError) note = localize('com_ui_integrations_account_error');
+      return { picture: picture(unused), name: known, note, muted: login == null };
+    }
+    if (status.isError) {
+      return {
+        picture: <Blank />,
+        name: localize('com_ui_integrations_account_error'),
+        muted: true,
+      };
+    }
+    if (status.data == null) {
+      return { picture: <Blank busy />, name: localize('com_ui_pr_account_checking'), muted: true };
+    }
+    if (signingIn) {
+      const finish = localize('com_ui_integrations_finish_sign_in', { 0: name });
+      return { picture: <Blank busy />, name: finish, muted: true };
+    }
+    if (expired) {
+      const ended = localize('com_ui_integrations_sign_in_expired');
+      return login != null
+        ? { picture: picture(true), name: login, note: ended, muted: true }
+        : { picture: tile, name: ended, muted: true };
+    }
+    return { picture: <Blank />, name: localize('com_ui_pr_account_not_connected'), muted: true };
+  };
 
   return (
     <OGDialog
@@ -338,46 +420,42 @@ export default function ConnectedAccounts({ compact = false }: { compact?: boole
       <div
         ref={groupRef}
         role="group"
-        aria-labelledby={labelId}
-        aria-describedby={descriptionId}
+        aria-label={compact ? name : undefined}
+        aria-labelledby={compact ? undefined : labelId}
+        aria-describedby={compact ? undefined : descriptionId}
         aria-busy={status.isLoading}
         className="flex flex-col gap-3"
       >
-        <div className="flex items-center gap-3">
-          <span
-            className={cn(
-              'text-text-primary flex shrink-0 items-center justify-center',
-              compact
-                ? 'bg-surface-tertiary size-6 rounded-full *:size-3.5'
-                : 'border-border-light bg-surface-secondary size-10 rounded-lg border',
-            )}
-            aria-hidden="true"
-          >
-            <Icon className={compact ? 'size-3.5' : 'size-5'} />
-          </span>
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            {/** The status sits beside the name, not in the row, so the description keeps the
-             *  column's width on a phone. */}
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <p
-                id={labelId}
-                className={cn('text-text-primary text-sm', !compact && 'font-medium')}
-              >
-                {name}
-              </p>
-              <div role="status">{statusContent}</div>
-            </div>
-            <p
-              id={descriptionId}
-              className={cn('text-text-secondary text-xs', compact && 'sr-only')}
+        {compact ? (
+          <Line live {...line()}>
+            {action}
+          </Line>
+        ) : (
+          <div className="flex items-center gap-3">
+            <span
+              className="border-border-light bg-surface-secondary text-text-primary flex size-10 shrink-0 items-center justify-center rounded-lg border"
+              aria-hidden="true"
             >
-              {localize(
-                unused ? 'com_ui_pr_account_unused_description' : 'com_ui_pr_account_description',
-              )}
-            </p>
+              <Icon className="size-5" />
+            </span>
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              {/** The status sits beside the name, not in the row, so the description keeps the
+               *  column's width on a phone. */}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <p id={labelId} className="text-text-primary text-sm font-medium">
+                  {name}
+                </p>
+                <div role="status">{statusContent}</div>
+              </div>
+              <p id={descriptionId} className="text-text-secondary text-xs">
+                {localize(
+                  unused ? 'com_ui_pr_account_unused_description' : 'com_ui_pr_account_description',
+                )}
+              </p>
+            </div>
+            <div className="shrink-0">{action}</div>
           </div>
-          <div className="shrink-0">{action}</div>
-        </div>
+        )}
         {connectError != null && <Alert variant="error">{localize(connectError)}</Alert>}
       </div>
 
@@ -421,8 +499,4 @@ export default function ConnectedAccounts({ compact = false }: { compact?: boole
       />
     </OGDialog>
   );
-}
-
-function StatusDot({ className }: { className: string }) {
-  return <span className={cn('size-1.5 shrink-0 rounded-full', className)} aria-hidden="true" />;
 }

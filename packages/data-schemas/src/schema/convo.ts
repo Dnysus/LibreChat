@@ -13,12 +13,56 @@ import {
   MAX_AGENT_EVENT_ACTOR_SUMMARY_LENGTH,
   MAX_AGENT_EVENT_ACTOR_TOOL_NAME_LENGTH,
 } from '~/types/convo';
-import { agentFadingContextDefinition } from './fading';
+import { agentA2AContextDefinition, agentFadingContextDefinition } from './fading';
 import { conversationPreset } from './defaults';
+import { contextEntrySchema } from './context';
 import { IConversation } from '~/types';
+
+/** The SDK signs the evidence, so what is read back must be exactly what was stored: without
+ *  `minimize: false` Mongoose drops empty objects, such as the arguments of a call without any. */
+const eventActorSuspensionSchema = new Schema(
+  {
+    suspension: { type: Schema.Types.Mixed, required: true },
+    kind: {
+      type: String,
+      enum: ['human_decision', 'internal_completion'],
+      default: 'human_decision',
+    },
+    appliedAction: {
+      type: {
+        toolName: { type: String, required: true },
+        toolCallId: { type: String, default: undefined },
+      },
+      _id: false,
+      default: undefined,
+    },
+    handlingGenerationCreatedAt: { type: Number, min: 0, default: undefined },
+    actionId: { type: String, required: true },
+    jobCreatedAt: { type: Number, required: true },
+    status: {
+      type: String,
+      enum: ['pending', 'claimed', 'pending_owned', 'claimed_owned', 'closed'],
+      required: true,
+    },
+    resumeAttemptId: { type: String, default: undefined },
+    outcome: {
+      type: String,
+      enum: ['committed', 'stale', 'settled', 'cancelled'],
+      default: undefined,
+    },
+    closedAt: { type: Date, default: undefined },
+    observedAt: { type: Date, required: true },
+  },
+  { _id: false, minimize: false },
+);
 
 const convoSchema: Schema<IConversation> = new Schema(
   {
+    importState: { type: String, select: false, enum: ['pending', 'cleaning'] },
+    importDigest: { type: String, select: false },
+    chatWriteReservations: { type: [String], select: false, default: undefined },
+    chatPublishedTickets: { type: [String], select: false, default: undefined },
+    chatMembershipRevision: { type: Number, select: false },
     generationWriteEpoch: { type: Number, select: false },
     conversationId: {
       type: String,
@@ -59,6 +103,14 @@ const convoSchema: Schema<IConversation> = new Schema(
     fixedScheduleClaim: { type: String, select: false },
     messageHistoryRevision: { type: String },
     sessionStarted: { type: Boolean, select: false },
+    /** The chat has history but no turn of its own yet, so plugins have not seen it start. */
+    startDue: { type: Boolean, select: false },
+    /** What plugins said as a stored chat started, kept for a first turn that fails. */
+    startNotes: {
+      type: [{ _id: false, plugin: String, text: String, isStart: Boolean }],
+      select: false,
+      default: undefined,
+    },
     messageDeletionInProgress: { type: String, select: false },
     user: {
       type: String,
@@ -122,6 +174,9 @@ const convoSchema: Schema<IConversation> = new Schema(
      *  carries the value read when its tool was created and applies only while it still matches,
      *  so moving away and back cannot revive an older report. Server-written only. */
     codeAttachmentEpoch: { type: Number, default: undefined, select: false },
+    /** Context the first segment's system prompt is rendered from. Server-written only, through
+     *  `setConvoContextAnchor`; may hold memory text, so it stays out of ordinary reads. */
+    contextAnchor: { type: [contextEntrySchema], select: false, default: undefined },
     agent_id: {
       type: String,
     },
@@ -154,6 +209,19 @@ const convoSchema: Schema<IConversation> = new Schema(
       _id: false,
       default: undefined,
       select: false,
+    },
+    /** Where a channel run started the conversation; written once by the channel service. */
+    channel: {
+      type: {
+        provider: { type: String, required: true },
+        teamId: { type: String, required: true },
+        channelId: { type: String, required: true },
+        threadTs: String,
+        name: String,
+        url: String,
+      },
+      _id: false,
+      default: undefined,
     },
     /** Authenticated event sources address child actors through this opaque binding.
      * The source never supplies the stored agent/thread target during delivery. */
@@ -236,6 +304,7 @@ const convoSchema: Schema<IConversation> = new Schema(
               default: undefined,
             },
             ...agentFadingContextDefinition,
+            a2a: agentA2AContextDefinition,
           },
           _id: false,
           default: undefined,
@@ -400,39 +469,7 @@ const convoSchema: Schema<IConversation> = new Schema(
      * opaque/Mixed so its exact versioned JSON shape survives round trips;
      * mirrored host fields provide bounded CAS predicates. */
     agentEventActorSuspension: {
-      type: {
-        suspension: { type: Schema.Types.Mixed, required: true },
-        kind: {
-          type: String,
-          enum: ['human_decision', 'internal_completion'],
-          default: 'human_decision',
-        },
-        appliedAction: {
-          type: {
-            toolName: { type: String, required: true },
-            toolCallId: { type: String, default: undefined },
-          },
-          _id: false,
-          default: undefined,
-        },
-        handlingGenerationCreatedAt: { type: Number, min: 0, default: undefined },
-        actionId: { type: String, required: true },
-        jobCreatedAt: { type: Number, required: true },
-        status: {
-          type: String,
-          enum: ['pending', 'claimed', 'pending_owned', 'claimed_owned', 'closed'],
-          required: true,
-        },
-        resumeAttemptId: { type: String, default: undefined },
-        outcome: {
-          type: String,
-          enum: ['committed', 'stale', 'settled', 'cancelled'],
-          default: undefined,
-        },
-        closedAt: { type: Date, default: undefined },
-        observedAt: { type: Date, required: true },
-      },
-      _id: false,
+      type: eventActorSuspensionSchema,
       default: undefined,
       select: false,
     },
@@ -494,6 +531,10 @@ const convoSchema: Schema<IConversation> = new Schema(
   { timestamps: true },
 );
 
+convoSchema.index(
+  { user: 1, tenantId: 1, importDigest: 1 },
+  { unique: true, partialFilterExpression: { importDigest: { $type: 'string' } } },
+);
 convoSchema.index({ expiredAt: 1 }, { expireAfterSeconds: 0 });
 convoSchema.index({ createdAt: 1, updatedAt: 1 });
 convoSchema.index({ conversationId: 1, user: 1, tenantId: 1 }, { unique: true });

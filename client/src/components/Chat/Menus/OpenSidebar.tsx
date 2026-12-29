@@ -50,6 +50,7 @@ export default function OpenSidebar({
           size="icon"
           variant="header-action"
           data-testid={testId}
+          data-icon-motion-scope="sidebar"
           aria-label={localize('com_nav_open_sidebar')}
           aria-expanded={false}
           aria-controls="chat-history-nav"
@@ -60,7 +61,7 @@ export default function OpenSidebar({
           <SidebarIcon
             icon={Sidebar}
             animation="panel-left-open"
-            className="icon-md rtl:-scale-x-100"
+            className="size-4 rtl:-scale-x-100"
           />
         </Button>
       }

@@ -26,6 +26,7 @@ import {
   useCreateSharedLinkMutation,
   useUpdateSharedLinkMutation,
   useDeleteSharedLinkMutation,
+  useGetConvoIdQuery,
 } from '~/data-provider';
 import GenericGrantAccessDialog from '~/components/Sharing/GenericGrantAccessDialog';
 import { useHasAccess, useResourcePermissions, useLocalize } from '~/hooks';
@@ -83,6 +84,7 @@ export default function SharedLinkButton({
   sharedLink,
   setSharedLink,
   snapshotFiles,
+  includeArtifacts,
 }: {
   share: TSharedLinkGetResponse | undefined;
   conversationId: string;
@@ -94,7 +96,9 @@ export default function SharedLinkButton({
   sharedLink: string;
   setSharedLink: (sharedLink: string) => void;
   snapshotFiles?: boolean;
+  includeArtifacts?: boolean;
 }) {
+  const { data: conversation } = useGetConvoIdQuery(conversationId);
   const localize = useLocalize();
   const { showToast } = useToastContext();
   const deleteButtonRef = useRef<HTMLButtonElement>(null);
@@ -165,7 +169,12 @@ export default function SharedLinkButton({
     setIsPublishing(true);
     try {
       const updateShare = await publishWithTailRetry(resolvePublicationTarget, (resolvedTargetId) =>
-        mutateAsync({ shareId, targetMessageId: resolvedTargetId, snapshotFiles }),
+        mutateAsync({
+          shareId,
+          targetMessageId: resolvedTargetId,
+          snapshotFiles,
+          includeArtifacts,
+        }),
       );
       setRefreshAnimationId((animationId) => animationId + 1);
       setSharedLink(generateShareLink(updateShare.shareId));
@@ -186,7 +195,12 @@ export default function SharedLinkButton({
     setIsPublishing(true);
     try {
       const share = await publishWithTailRetry(resolvePublicationTarget, (resolvedTargetId) =>
-        mutate({ conversationId, targetMessageId: resolvedTargetId, snapshotFiles }),
+        mutate({
+          conversationId,
+          targetMessageId: resolvedTargetId,
+          snapshotFiles,
+          includeArtifacts,
+        }),
       );
       setSharedLink(generateShareLink(share.shareId));
     } catch (error) {
@@ -281,7 +295,7 @@ export default function SharedLinkButton({
               <GenericGrantAccessDialog
                 resourceType={ResourceType.SHARED_LINK}
                 resourceDbId={share?._id}
-                resourceName={share?.shareId ?? undefined}
+                resourceName={conversation?.title ?? undefined}
               >
                 <TooltipAnchor
                   description={localize('com_ui_shared_link_manage_access')}
@@ -402,6 +416,8 @@ export default function SharedLinkButton({
               <OGDialogTitle>{localize('com_ui_update_shared_link_confirm_title')}</OGDialogTitle>
               <OGDialogDescription>
                 {localize('com_ui_update_shared_link_confirm_description')}
+                {includeArtifacts === true &&
+                  ` ${localize('com_ui_share_artifacts_update_confirm')}`}
               </OGDialogDescription>
             </OGDialogHeader>
             <div className="flex justify-end gap-2 pt-4">
@@ -445,7 +461,7 @@ export default function SharedLinkButton({
                 </Label>
               </div>
             </div>
-            <div className="flex justify-end gap-4 pt-4">
+            <div className="flex justify-end gap-2 pt-4">
               <OGDialogClose asChild>
                 <Button variant="outline">{localize('com_ui_cancel')}</Button>
               </OGDialogClose>

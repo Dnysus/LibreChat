@@ -1,5 +1,9 @@
 const mockRunStorage = { read: jest.fn() };
-const mockIdentityStorage = { readChannelIdentity: jest.fn(), saveChannelIdentity: jest.fn() };
+const mockIdentityStorage = {
+  readChannelIdentity: jest.fn(),
+  readWorkspaceIdentity: jest.fn(),
+  saveChannelIdentity: jest.fn(),
+};
 const mockResponseStorage = {};
 const mockGetChannelMetadata = jest.fn();
 const mockGetConfig = jest.fn();
@@ -38,6 +42,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   process.env.DOMAIN_CLIENT = 'http://192.168.1.50:3080';
   mockIdentityStorage.readChannelIdentity.mockResolvedValue(null);
+  mockIdentityStorage.readWorkspaceIdentity.mockResolvedValue({ kind: 'none' });
   mockGetConfig.mockResolvedValue({ endpoints: { agents: { channels: { enabled: false } } } });
 });
 afterEach(() => {
@@ -47,7 +52,7 @@ afterEach(() => {
 
 it('loads the actual disabled host without validating a link origin or reading configuration', () => {
   const leaf = require('./ChannelAuthority');
-  expect(leaf.storage).toBe(mockRunStorage);
+  expect(leaf.storage.read).toBe(mockRunStorage.read);
   expect(leaf.authority.identity).toBeDefined();
   expect(leaf.responseCredentials.isCurrent).toBeDefined();
   expect(leaf.authorizeTrigger).toBeUndefined();
@@ -74,7 +79,7 @@ it('refuses an unsafe origin at actual ticket issuance before persisting a ticke
     revision: 'v1',
     status: 'active',
     type: 'slack',
-    slack: { teamId: 'T1' },
+    slack: { teamId: 'T1', appId: 'A1', appIdVerified: true },
   });
   await expect(
     leaf.authority.identity.issue({
@@ -83,6 +88,7 @@ it('refuses an unsafe origin at actual ticket issuance before persisting a ticke
       agentId: 'agent',
       channelRevision: 'v1',
       teamId: 'T1',
+      appId: 'A1',
       externalUserId: 'U1',
     }),
   ).rejects.toThrow('HTTPS');
@@ -99,7 +105,7 @@ it('issues a ticket to the installed link page using the trusted deployment orig
     revision: 'v1',
     status: 'active',
     type: 'slack',
-    slack: { teamId: 'T1' },
+    slack: { teamId: 'T1', appId: 'A1', appIdVerified: true },
   });
   mockIdentityStorage.saveChannelIdentity.mockResolvedValue(true);
   const result = await leaf.authority.identity.issue({
@@ -108,6 +114,7 @@ it('issues a ticket to the installed link page using the trusted deployment orig
     agentId: 'agent',
     channelRevision: 'v1',
     teamId: 'T1',
+    appId: 'A1',
     externalUserId: 'U1',
   });
   expect(result.ok).toBe(true);

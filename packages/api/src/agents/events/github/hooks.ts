@@ -161,7 +161,7 @@ export function gitHubTokenHooks(client: TokenClient, store: TokenStore): TokenH
     events: string[],
     stored: StoredHook | undefined,
     spec: { url: string; secret: string },
-    may: () => Promise<void>,
+    may: (creating?: string) => Promise<void>,
   ): Promise<StoredHook> {
     /**
      * `at`: where GitHub may hold it now, when that is known better than what was stored. A
@@ -202,7 +202,7 @@ export function gitHubTokenHooks(client: TokenClient, store: TokenStore): TokenH
       }
       return { target, id: found.id, url: spec.url, events, status: 'active' };
     }
-    await may();
+    await may(target);
     const made = await ask(() => client.create(token, target, { ...spec, events }));
     // A create whose answer was lost may still have made it, at this address.
     if (!made.ok) return failed(made, { url: spec.url });
@@ -211,7 +211,7 @@ export function gitHubTokenHooks(client: TokenClient, store: TokenStore): TokenH
 
   /**
    * Brings one connection's webhooks in line with the revision wanted when it starts, or removes a
-   * connection being removed. Only the leader's reconcile job calls it, one connection at a time;
+   * connection being removed. A disconnect may overlap the leader's reconcile job.
    * every step is idempotent (a webhook is found by its address before one is made, and one
    * already gone is deleted), and the revision is marked applied by compare-and-set, so a change
    * asked for meanwhile is simply applied on the next pass, and a pass a new leader repeats does
@@ -220,16 +220,36 @@ export function gitHubTokenHooks(client: TokenClient, store: TokenStore): TokenH
   async function reconcile(
     id: string,
     guard: () => Promise<boolean> = async () => true,
+    graceMs = 0,
+    confirmRemoval = false,
   ): Promise<boolean> {
-    const may = async () => {
-      if (!(await guard())) throw new ReconcileStopped();
-    };
     const held = await store.held(id);
+    const may = async (creating?: string) => {
+      if (!(await guard())) throw new ReconcileStopped();
+      if (
+        held != null &&
+        (creating != null || held.connection.integration != null) &&
+        !held.connection.removing &&
+        store.canChangeHooks &&
+        !(await store.canChangeHooks(id, creating))
+      )
+        throw new ReconcileStopped();
+    };
     if (held == null) {
       return true;
     }
     if (held.connection.removing === true) {
-      return remove(held, may);
+      // A disconnect or a queued job can race another sweep after pending() ran.
+      if (held.removedAt != null && Date.now() < held.removedAt.getTime() + graceMs) {
+        return true;
+      }
+      if (!held.token) {
+        await may();
+        if (confirmRemoval && held.hooks.length > 0) return false;
+        await store.finish(held.connection, held.hooks.length);
+        return true;
+      }
+      return remove(held, may, confirmRemoval);
     }
     if (held.connection.status !== 'active') {
       return true;
@@ -307,23 +327,38 @@ export function gitHubTokenHooks(client: TokenClient, store: TokenStore): TokenH
    * go only once a sweep finds nothing. So a webhook a pass made after the removal began is found
    * by the next sweep. While GitHub cannot be asked, the removal waits for a later pass.
    */
-  async function remove(held: HeldToken, may: () => Promise<void>): Promise<boolean> {
+  async function remove(
+    held: HeldToken,
+    may: () => Promise<void>,
+    confirmRemoval: boolean,
+  ): Promise<boolean> {
     const url = store.ingress(held.connection.id);
     let deleted = false;
+    let incomplete = false;
     for (const hook of held.hooks) {
+      await may();
       const listed = await ask(() => client.hooks(held.token, hook.target));
-      if (!listed.ok && (listed.error === 'unavailable' || listed.error === 'limited')) {
-        return retryLater(held);
+      if (
+        !listed.ok &&
+        (confirmRemoval || listed.error === 'unavailable' || listed.error === 'limited')
+      ) {
+        incomplete = true;
+        continue;
       }
       const found = listed.ok ? ours(listed.value, hook, url) : undefined;
       if (found == null) continue;
       await may();
       const removed = await ask(() => client.remove(held.token, hook.target, found.id));
-      if (!removed.ok && (removed.error === 'unavailable' || removed.error === 'limited')) {
-        return retryLater(held);
+      if (
+        !removed.ok &&
+        (confirmRemoval || removed.error === 'unavailable' || removed.error === 'limited')
+      ) {
+        incomplete = true;
+        continue;
       }
       deleted = true;
     }
+    if (incomplete) return retryLater(held);
     if (deleted || held.removedAt == null) {
       await store.tombstone(held.connection.id);
       return true;
@@ -332,9 +367,9 @@ export function gitHubTokenHooks(client: TokenClient, store: TokenStore): TokenH
     return true;
   }
 
-  async function check(id: string, targets: readonly string[]): Promise<HookCheck> {
+  async function check(id: string, targets: readonly string[], writers = true): Promise<HookCheck> {
     const held = await store.held(id);
-    if (held == null) return 'gone';
+    if (held == null || held.connection.removing === true) return 'gone';
     for (const target of targets) {
       const read = readTarget(target);
       if (read == null) return { code: 'missing', target };
@@ -345,7 +380,20 @@ export function gitHubTokenHooks(client: TokenClient, store: TokenStore): TokenH
       // webhooks does not hold. A token that may read but not write them is told when its
       // webhook is made, as that webhook's `forbidden`.
       const listed = await ask(() => client.hooks(held.token, target));
-      if (listed.ok) continue;
+      if (listed.ok) {
+        // Hook administration alone says nothing about reading a private repository's
+        // collaborators. Ask the same endpoint delivery uses, without granting anybody write.
+        if (writers && read.name != null) {
+          const access = await ask(() =>
+            client.writes(held.token, target, held.connection.account.name),
+          );
+          if (!access.ok) {
+            if (access.error === 'missing' || access.error === 'forbidden') return 'private_access';
+            return 'unavailable';
+          }
+        }
+        continue;
+      }
       if (listed.error === 'unavailable' || listed.error === 'limited') return 'unavailable';
       const need = listed.need != null ? { need: listed.need } : {};
       // GitHub answers 404 both for no such repository and for webhooks the token may not see.

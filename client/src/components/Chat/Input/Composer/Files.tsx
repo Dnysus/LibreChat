@@ -1,9 +1,9 @@
 import { memo, useRef, useMemo, useState, useEffect } from 'react';
 import { Eye, Search } from 'lucide-react';
 import { getPreviewKind } from '@librechat/chat';
-import { apiBaseUrl } from 'librechat-data-provider';
-import { Button, IconButton, Spinner, useToastContext } from '@librechat/client';
+import { apiBaseUrl, resolveSandboxFilename } from 'librechat-data-provider';
 import { FilePreview, getFileType, DialogImage } from '@librechat/chat/components';
+import { EmptyState, Button, IconButton, Spinner, useToastContext } from '@librechat/client';
 import type { TFile, FileCatalogView } from 'librechat-data-provider';
 import type { TranslationKeys } from '~/hooks';
 import FilePreviewDialog, {
@@ -107,7 +107,7 @@ const FileCard = memo(function FileCard({ file, onAttach, onPreview, disabled }:
         type="button"
         onClick={() => onAttach(file)}
         disabled={disabled}
-        className="focus-visible:ring-ring-primary flex h-full w-full cursor-pointer flex-col gap-2 rounded-2xl p-4 text-start focus:outline-hidden focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-50"
+        className="focus-visible:ring-focus-control flex h-full w-full cursor-pointer flex-col gap-2 rounded-2xl p-4 text-start focus:outline-hidden focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-50"
       >
         <span className="flex w-full min-w-0 items-start gap-3">
           <Thumbnail file={file} />
@@ -136,7 +136,7 @@ const FileCard = memo(function FileCard({ file, onAttach, onPreview, disabled }:
 
 /** What the grid shows in place of cards: still loading, the list failed to
  *  load, or nothing matches the search and view. */
-function EmptyState({
+function FileStatus({
   loading,
   failed,
   onRetry,
@@ -172,11 +172,8 @@ function EmptyState({
     );
   }
   return (
-    <div role="status" className="flex flex-col items-center justify-center py-16 text-center">
-      <Search className="text-text-tertiary size-8 opacity-40" aria-hidden="true" />
-      <p className="text-text-secondary mt-3 text-sm">
-        {text ?? localize('com_ui_composer_no_results')}
-      </p>
+    <div role="status">
+      <EmptyState icon={Search} title={text ?? localize('com_ui_composer_no_results')} />
     </div>
   );
 }
@@ -227,8 +224,10 @@ export default function FileGrid({
       typeof IntersectionObserver === 'undefined'
     )
       return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) void fetchNextPage({ cancelRefetch: false });
+    const observer = new IntersectionObserver((entries) => {
+      if (entries[entries.length - 1].isIntersecting) {
+        void fetchNextPage({ cancelRefetch: false });
+      }
     });
     observer.observe(more.current);
     return () => observer.disconnect();
@@ -329,7 +328,7 @@ export default function FileGrid({
   return (
     <>
       {visible.length === 0 ? (
-        <EmptyState
+        <FileStatus
           loading={isLoading}
           failed={isError && files.length === 0}
           onRetry={() => void refetch()}
@@ -378,7 +377,8 @@ export default function FileGrid({
         title={previewing?.filename ?? undefined}
         downloadImage={() => {
           if (imageUrl != null) {
-            triggerDownload(imageUrl, previewing?.filename ?? 'image');
+            const name = previewing?.filename ?? 'image';
+            triggerDownload(imageUrl, resolveSandboxFilename(name, previewing?.type));
           }
         }}
       />

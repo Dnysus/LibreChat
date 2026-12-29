@@ -2,19 +2,23 @@
  * @jest-environment jsdom
  */
 import React from 'react';
+import { Provider, createStore } from 'jotai';
 import { useLocalize } from '@librechat/client';
 import { Tools, Constants } from 'librechat-data-provider';
 import { act, render, screen, waitFor, fireEvent } from '@testing-library/react';
+import type { ToolInfo, ToolInfoMatch, ToolInfoProps } from '../../partTypes';
+import type { ToolProgress } from '../../../core/parts/progress';
 import type { ToolCallChrome } from '../../../react/host';
-import type { ToolInfoProps } from '../../partTypes';
 import {
   LoneGroupContext,
   SoleToolContext,
   GeneratedToolLabelContext,
 } from '../../../react/parts/disclosure';
 import { createMessagePartsHost } from '../../../__fixtures__/partsHost';
+import { toolProgressFamily } from '../../../react/stream/progress';
 import { MessagePartsHostProvider } from '../../../react/host';
 import { initEnglish } from '../../../__fixtures__/i18n';
+import { ptcTraceKey } from '../../../react/stream/ptc';
 import { ToolAuthWarningContext } from '../auth';
 import ToolCall from '../ToolCall';
 
@@ -78,15 +82,18 @@ const chrome: Omit<ToolCallChrome, 'localize'> = {
 
 function Host({
   children,
+  messageId = '',
   autoExpand = false,
 }: {
   children: React.ReactNode;
+  messageId?: string;
   autoExpand?: boolean;
 }): React.ReactElement {
   const localize = useLocalize();
   return (
     <MessagePartsHostProvider
       host={createMessagePartsHost({
+        useMessage: () => ({ messageId }),
         useAutoExpandTools: () => autoExpand,
         useToolCallChrome: () => ({ ...chrome, localize }),
       })}
@@ -111,6 +118,63 @@ describe('ToolCall', () => {
     jest.clearAllMocks();
     bindMCPOAuth.mockResolvedValue({ success: true });
     bindActionOAuth.mockResolvedValue({ success: true });
+  });
+
+  describe('a call the reviewer kept from running', () => {
+    it.each([
+      ['Blocked: no', '{}', 'Not run: testFunction'],
+      ['Error: use the other tool', '{"intent":"Delete the file"}', 'Not run: Delete the file'],
+    ])('says so on the row and to a screen reader (output %s)', (output, args, text) => {
+      const { container } = renderWithRecoil(
+        <ToolCall {...mockProps} args={args} output={output} runStepStatus="completed" notRun />,
+      );
+      expect(screen.getByTestId('progress-text')).toHaveTextContent(text);
+      expect(container.querySelector('[aria-live="polite"]')).toHaveTextContent(text);
+    });
+  });
+
+  describe('progress of a running tool', () => {
+    const d = Constants.mcp_delimiter;
+    const key = ptcTraceKey('reply', 'call-1');
+    const renderCall = (props: { isSubmitting: boolean; output?: string }) => {
+      const store = createStore();
+      render(
+        <Provider store={store}>
+          <Host messageId="reply">
+            <ToolCall
+              args=""
+              name={`import${d}sales`}
+              toolCallId="call-1"
+              initialProgress={props.isSubmitting ? 0.1 : 1}
+              {...props}
+            />
+          </Host>
+        </Provider>,
+      );
+      return (value: ToolProgress | null) => act(() => store.set(toolProgressFamily(key), value));
+    };
+
+    it('shows it on the line in place of the server, and whole in the opened card', () => {
+      const report = renderCall({ isSubmitting: true });
+      expect(screen.getByTestId('subtitle')).toHaveTextContent('in sales');
+
+      report({ progress: 5, total: 12, message: 'Reading **a** <b>file</b>' });
+      const text = '5 of 12 · Reading **a** <b>file</b>';
+      expect(screen.getByTestId('subtitle').textContent).toBe(text);
+
+      fireEvent.click(screen.getByTestId('progress-text'));
+      expect(screen.getAllByText(text)).toHaveLength(2);
+
+      report({ progress: 6 });
+      expect(screen.getByTestId('subtitle')).toHaveTextContent('in sales');
+    });
+
+    it('shows nothing of it once the tool has finished', () => {
+      const report = renderCall({ isSubmitting: false, output: 'done' });
+      report({ progress: 5, total: 12, message: 'Reading' });
+      expect(screen.getByTestId('subtitle')).toHaveTextContent('in sales');
+      expect(screen.queryByText(/5 of 12/)).not.toBeInTheDocument();
+    });
   });
 
   describe('client tool handoff', () => {
@@ -225,7 +289,7 @@ describe('ToolCall', () => {
   it('uses a friendly label for the set_memory tool', () => {
     renderWithRecoil(<ToolCall {...mockProps} name="set_memory" />);
 
-    expect(screen.getByTestId('progress-text')).toHaveTextContent('Ran Save Memory');
+    expect(screen.getByTestId('progress-text')).toHaveTextContent('Ran Save memory');
     expect(screen.queryByText(/set_memory/)).not.toBeInTheDocument();
   });
 
@@ -426,7 +490,7 @@ describe('ToolCall', () => {
         click.mockRestore();
       });
 
-      const signInButton = () => screen.getByRole('button', { name: 'Sign-in to mcp.example.com' });
+      const signInButton = () => screen.getByRole('button', { name: 'Sign-in to clickhouse' });
 
       it('binds when the prompt appears and opens the provider within the tap', async () => {
         bindMCPOAuth.mockResolvedValue({ success: true });
@@ -446,8 +510,7 @@ describe('ToolCall', () => {
         bindMCPOAuth.mockResolvedValue({ success: true });
         const notionCallback = 'https://chat.example.com/api/mcp/notion/oauth/callback';
         const notionAuth = `https://notion.example.com/authorize?redirect_uri=${encodeURIComponent(notionCallback)}`;
-        const notionButton = () =>
-          screen.getByRole('button', { name: 'Sign-in to notion.example.com' });
+        const notionButton = () => screen.getByRole('button', { name: 'Sign-in to notion' });
         renderWithRecoil(
           <>
             <ToolCall {...mcpProps} />
@@ -509,6 +572,47 @@ describe('ToolCall', () => {
 
         fireEvent.click(signInButton());
         expect(click).toHaveBeenCalledTimes(1);
+      });
+
+      it('uses the configured server title on the button and exposes the auth host in a tooltip', async () => {
+        const titledHost = createMessagePartsHost({
+          useToolCallChrome: () => ({
+            ...chrome,
+            localize: (key, values) =>
+              key === 'com_ui_sign_in_to_domain' ? `Sign-in to ${values?.[0]}` : key,
+            mcpServerTitle: (server) => (server === 'clickhouse' ? 'ClickHouse Cloud' : undefined),
+          }),
+        });
+        render(
+          <MessagePartsHostProvider host={titledHost}>
+            <ToolCall {...mcpProps} />
+          </MessagePartsHostProvider>,
+        );
+
+        const button = screen.getByRole('button', { name: 'Sign-in to ClickHouse Cloud' });
+        await waitFor(() => expect(button).toBeEnabled());
+        expect(button).not.toHaveAttribute('title');
+
+        fireEvent.keyDown(document.body, { key: 'Tab' });
+        act(() => button.focus());
+        expect(await screen.findByRole('tooltip')).toHaveTextContent('mcp.example.com');
+      });
+
+      it('keeps the auth hostname for non-MCP action OAuth calls', () => {
+        const actionCallback = 'https://chat.example.com/api/actions/action-1/oauth/callback';
+        renderWithRecoil(
+          <ToolCall
+            {...mockProps}
+            name="action_name"
+            initialProgress={0.5}
+            isSubmitting={true}
+            auth={`https://auth.example.com/authorize?redirect_uri=${encodeURIComponent(actionCallback)}`}
+          />,
+        );
+
+        expect(
+          screen.getByRole('button', { name: 'Sign-in to auth.example.com' }),
+        ).toBeInTheDocument();
       });
     });
 
@@ -1028,6 +1132,48 @@ describe('a host body for the expanded card', () => {
     );
     expect(screen.queryByTestId('tool-call-info')).not.toBeInTheDocument();
     expect(screen.getByTestId('progress-text')).toHaveTextContent('Ran run_select_query');
+  });
+
+  it('finds a body by server, and tells it the name without the server', () => {
+    const body = ({ name, functionName, domain }: ToolInfoProps) => (
+      <div data-testid="host-body">{[name, functionName, domain].join('|')}</div>
+    );
+    const matchInfo = jest.fn(({ domain }: ToolInfoMatch) =>
+      domain === 'warehouse' ? body : undefined,
+    );
+    const call = (name: string, info?: ToolInfo) => (
+      <Host autoExpand>
+        <ToolCall
+          key={name}
+          name={name}
+          args="{}"
+          output="[1]"
+          initialProgress={1}
+          isSubmitting={false}
+          matchInfo={matchInfo}
+          info={info}
+        />
+      </Host>
+    );
+    const { rerender } = render(call('run_query_mcp_warehouse'));
+    expect(screen.getByTestId('host-body')).toHaveTextContent(
+      'run_query_mcp_warehouse|run_query|warehouse',
+    );
+
+    rerender(call('forecast_mcp_weather'));
+    expect(screen.queryByTestId('host-body')).not.toBeInTheDocument();
+    expect(screen.getByTestId('tool-call-info')).toBeInTheDocument();
+
+    rerender(call('calculator'));
+    expect(matchInfo).toHaveBeenLastCalledWith({
+      name: 'calculator',
+      functionName: 'calculator',
+      domain: undefined,
+    });
+
+    rerender(call('list_tables_mcp_warehouse', () => <div data-testid="named-body" />));
+    expect(screen.getByTestId('named-body')).toBeInTheDocument();
+    expect(screen.queryByTestId('host-body')).not.toBeInTheDocument();
   });
 
   it('mounts a stateful host body on its own, so opening and closing the card keeps working', () => {

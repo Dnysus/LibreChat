@@ -1,5 +1,7 @@
 import type { SubjectAdapter } from './subject';
 import { classifyTurnFailure, createRunSettler, settleStoppedTurn } from './settle';
+import { AgentNotFoundError } from '~/agents/errors';
+import { asTurn } from '~/agents/chat/turn.helper';
 
 type Adapter = Pick<SubjectAdapter, 'claims' | 'settle'>;
 
@@ -8,7 +10,7 @@ const OWNER = 'owner-1';
 function trigger(source: Record<string, unknown>) {
   return {
     user: { id: OWNER },
-    _isAgentTrigger: true,
+    ...asTurn({ triggered: true }),
     body: {
       agent_id: 'agent_1',
       clientRequestId: 'delivery-1',
@@ -62,7 +64,7 @@ describe('createRunSettler', () => {
 
   it('settles nothing for a request no trigger made', async () => {
     const mine = adapter('subscription');
-    const req = { ...subscription, _isAgentTrigger: false };
+    const req = { ...subscription, ...asTurn({ triggered: false }, subscription) };
     await expect(createRunSettler([mine])(req, { status: 'success' })).resolves.toBe(true);
     expect(mine.settle).not.toHaveBeenCalled();
   });
@@ -157,7 +159,30 @@ describe('classifyTurnFailure', () => {
       status: 'error',
       error: 'provider exploded',
     });
+    const networkFailure = Object.assign(new Error('connect ECONNREFUSED 10.0.0.1:443'), {
+      code: 'ECONNREFUSED',
+    });
+    expect(classifyTurnFailure(networkFailure)).toEqual({
+      status: 'error',
+      error: 'connect ECONNREFUSED 10.0.0.1:443',
+    });
     expect(classifyTurnFailure({})).toEqual({ status: 'error', error: 'Generation failed' });
+  });
+
+  it('says of a run that found its agent gone what a refused one says', () => {
+    expect(classifyTurnFailure(new AgentNotFoundError())).toEqual({
+      status: 'error',
+      error: 'no_access',
+    });
+  });
+
+  it('keeps keys off the run record', () => {
+    const failed = new Error('401 {"api-key":"MADEUPVALUE0000"} was rejected');
+    for (const aborted of [false, true]) {
+      expect(classifyTurnFailure(failed, aborted).error).toBe(
+        '401 {"api-key":"[REDACTED]"} was rejected',
+      );
+    }
   });
 
   it('settles a stopped turn, or one whose schedule ended, as interrupted', () => {

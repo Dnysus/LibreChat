@@ -4,6 +4,7 @@ import { ErrorTypes, SystemRoles } from 'librechat-data-provider';
 import { getTenantId, tenantStorage, createMethods, createModels } from '@librechat/data-schemas';
 import type { IUser, AppConfig, UserRecord } from '@librechat/data-schemas';
 import type { LoginUserResolution } from './provision';
+import { createLocalRegistration } from './registration';
 import { withBootstrapRole } from './bootstrap';
 import { provisionSocialUser } from './social';
 import { createUserOnce } from './provision';
@@ -390,7 +391,10 @@ describe('provisionLdapUser', () => {
 
   function ldapLogin(
     user: UserRecord | null,
-    values = { email: 'ldap@example.com', username: 'ldap' },
+    values: { email: string; username: string; generated?: boolean; ldapId?: string } = {
+      email: 'ldap@example.com',
+      username: 'ldap',
+    },
   ) {
     return provisionLdapUser({
       user,
@@ -407,6 +411,38 @@ describe('provisionLdapUser', () => {
       findBalanceByUser,
     });
   }
+
+  it('assigns separate addresses to concurrent directory users with the same username', async () => {
+    await User.create({ email: 'first@example.com' });
+    getAppConfig.mockResolvedValue(appConfigWith(['ldap.local'], startBalance));
+    const values = { username: 'Alex', email: 'Alex@ldap.local', generated: true };
+    const logins = await Promise.all(
+      ['one', 'two'].map((id) => ldapLogin(null, { ...values, ldapId: id })),
+    );
+    const users = await User.find({ provider: 'ldap' }).lean();
+    expect(users.map((user) => user.ldapId).sort()).toEqual(['one', 'two']);
+    expect(users.map((user) => user.email)).toEqual(
+      expect.arrayContaining([
+        'alex@ldap.local',
+        expect.stringMatching(/^[a-f0-9]{64}@ldap[.]local$/),
+      ]),
+    );
+    for (const login of logins) {
+      expect(login.user?.email).toBe(
+        users.find((user) => user.ldapId === login.user?.ldapId)?.email,
+      );
+    }
+    expect(await mongoose.models.Balance.countDocuments()).toBe(2);
+  });
+
+  it('recovers the same account on simultaneous first sign-ins without mail', async () => {
+    await User.create({ email: 'first@example.com' });
+    const values = { username: 'Alex', email: 'Alex@ldap.local', generated: true };
+    const [first, second] = await Promise.all([ldapLogin(null, values), ldapLogin(null, values)]);
+    expect(first.user?.email).toBe('alex@ldap.local');
+    expect(second.user?._id.toString()).toBe(first.user?._id.toString());
+    expect(await User.countDocuments({ ldapId })).toBe(1);
+  });
 
   it('creates the first LDAP user in an empty tenant as USER', async () => {
     const result = await tenantStorage.run({ tenantId: 'tenant-a' }, () => ldapLogin(null));
@@ -491,6 +527,88 @@ describe('provisionLdapUser', () => {
         role: SystemRoles.ADMIN,
       }),
     );
+  });
+});
+
+describe('createLocalRegistration', () => {
+  type Registration = Parameters<typeof createLocalRegistration>[0];
+
+  const register = (
+    name: string,
+    verifyEmail: Registration['verifyEmail'],
+    lock: Registration['lock'] = methods.withUserBootstrapLock,
+  ) =>
+    createLocalRegistration({
+      validate: () => ({
+        success: true,
+        data: { email: `${name}@example.com`, password: 'password', name, username: name },
+      }),
+      formatIssues: () => '',
+      tenant: getTenantId,
+      getPreAuthConfig: getAppConfig,
+      getRoleConfig: getAppConfig,
+      isAllowedDomain: () => true,
+      find: (email) => methods.findUser({ email }, 'email _id'),
+      count: methods.countUsersForBootstrap,
+      lock,
+      hash: async (secret) => secret,
+      disableTTL: () => false,
+      create: ({ avatar, ...user }) => User.create({ ...user, avatar: avatar ?? undefined }),
+      emailEnabled: () => true,
+      verifyEmail,
+      markVerified: async () => undefined,
+      remove: (id) => methods.deleteUserById(id.toString()),
+      logger: { error: jest.fn(), info: jest.fn(), warn: jest.fn() },
+      domainMessage: 'domain',
+      verificationMessage: 'verify',
+    })({});
+  const failMail = () => Promise.reject(new Error('smtp down'));
+  const accounts = () =>
+    User.find().sort({ email: 1 }).select('-_id email role emailVerified').lean();
+
+  it('keeps the first administrator when its mail fails after another user has joined', async () => {
+    const first = await register('admin', async () => {
+      await register('member', async () => undefined);
+      throw new Error('smtp down');
+    });
+
+    expect(first).toEqual({ status: 200, message: 'verify', userCreated: true });
+    expect(await accounts()).toEqual([
+      { email: 'admin@example.com', role: SystemRoles.ADMIN, emailVerified: false },
+      { email: 'member@example.com', role: SystemRoles.USER, emailVerified: false },
+    ]);
+  });
+
+  it('removes a later account whose verification mail fails', async () => {
+    await register('admin', async () => undefined);
+
+    const second = await register('member', failMail);
+
+    expect(second).toEqual({ status: 500, message: 'Something went wrong' });
+    expect(await accounts()).toEqual([expect.objectContaining({ email: 'admin@example.com' })]);
+  });
+
+  it('asks for a later retry, creating nothing, when the lock indexes miss the deadline', async () => {
+    const stalled = new Promise<never>(() => undefined);
+    const build = jest.spyOn(mongoose.models.ResourceLock, 'createIndexes');
+    build.mockReturnValue(stalled);
+    getAppConfig.mockResolvedValue({
+      ...baseConfig,
+      registration: { bootstrap: { waitMs: 1_000, indexBuildWaitMs: 1_000 } },
+    } as Partial<AppConfig> as AppConfig);
+    try {
+      const { withUserBootstrapLock } = createMethods(mongoose);
+      const result = await register('admin', async () => undefined, withUserBootstrapLock);
+
+      expect(result).toEqual({
+        status: 503,
+        code: 'REGISTRATION_NOT_READY',
+        message: 'The server is still starting up and needs a moment.',
+      });
+      expect(await User.countDocuments()).toBe(0);
+    } finally {
+      build.mockRestore();
+    }
   });
 });
 

@@ -411,6 +411,10 @@ function writeContent(
         existingToolCall.approval && {
           approval: existingToolCall.approval,
         }),
+      ...(existingToolCall?.id === id &&
+        existingToolCall.inputs && {
+          inputs: existingToolCall.inputs,
+        }),
       auth: isOAuthToolCallName(name)
         ? (contentPart.tool_call.auth ?? existingToolCall?.auth)
         : contentPart.tool_call.auth,
@@ -435,6 +439,10 @@ function writeContent(
       }
       if (contentPart.tool_call.executor != null) {
         newToolCall.executor = contentPart.tool_call.executor;
+      }
+      const dispatched = (contentPart.tool_call as Agents.ToolCall).dispatched;
+      if (dispatched != null) {
+        newToolCall.dispatched = dispatched;
       }
     }
 

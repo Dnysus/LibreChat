@@ -26,7 +26,7 @@ import {
 } from '~/data-provider';
 import useFavoritesData from '~/components/Nav/Favorites/useFavoritesData';
 import FavoriteItem from '~/components/Nav/Favorites/FavoriteItem';
-import SidebarIcon from '~/components/UnifiedSidebar/icons/Icon';
+import { runningChats } from '~/components/Conversations/running';
 import { useLocalize, useLocalStorage } from '~/hooks';
 import { getSpecAgentAvatarURL, cn } from '~/utils';
 import { NotificationSeverity } from '~/common';
@@ -346,10 +346,7 @@ const PinnedSection = ({
   const pinMutation = usePinConversationMutation();
   const { showToast } = useToastContext();
   const sectionRef = useRef<HTMLDivElement | null>(null);
-  const activeJobIds = useMemo(
-    () => new Set(activeJobsData?.activeJobIds ?? []),
-    [activeJobsData?.activeJobIds],
-  );
+  const activeJobIds = useMemo(() => runningChats(activeJobsData), [activeJobsData]);
 
   /* Dropping an unpinned conversation anywhere on the section pins it. Row
    * drops reorder instead (their targets carry no drop handler, so a drop that
@@ -462,6 +459,9 @@ const PinnedSection = ({
    * drag cannot clobber the in-flight arrangement. */
   const dragEntriesRef = useRef<PinnedEntry[]>(orderedEntries);
   const dragMembershipRef = useRef(naturalEntries);
+  /* Whether that list is the user's own arrangement. `liveEntries` says so only once it has
+   * rendered, and a finished request can render the section before a hover's update does. */
+  const heldRef = useRef(false);
   const [liveEntries, setLiveEntries] = useState<PinnedEntry[] | null>(null);
   const [announcement, setAnnouncement] = useState('');
   /** `RenameForm` has no blur cancellation, so a second row's form can open
@@ -484,7 +484,7 @@ const PinnedSection = ({
     });
   }, []);
 
-  if (orderedEntries !== dragEntriesRef.current && liveEntries === null) {
+  if (!heldRef.current) {
     dragEntriesRef.current = orderedEntries;
     dragMembershipRef.current = naturalEntries;
   }
@@ -525,6 +525,7 @@ const PinnedSection = ({
     const [moved] = list.splice(from, 1);
     list.splice(to, 0, moved);
     dragEntriesRef.current = list;
+    heldRef.current = true;
     hasReorderedRef.current = true;
     arrangementRef.current += 1;
     setLiveEntries(list);
@@ -549,6 +550,7 @@ const PinnedSection = ({
       const [moved] = list.splice(from, 1);
       list.splice(to, 0, moved);
       dragEntriesRef.current = list;
+      heldRef.current = true;
       hasReorderedRef.current = true;
       arrangementRef.current += 1;
       setLiveEntries(list);
@@ -581,6 +583,7 @@ const PinnedSection = ({
         /* The drop filed the chat into a project or back into Chats. The rows
          * the pointer crossed on the way shifted only incidentally, so that
          * movement is discarded rather than saved as a deliberate reorder. */
+        heldRef.current = false;
         setLiveEntries(null);
         return;
       }
@@ -630,6 +633,7 @@ const PinnedSection = ({
           if (arrangementRef.current !== arrangement) {
             return;
           }
+          heldRef.current = false;
           setLiveEntries(null);
         },
       });
@@ -736,7 +740,6 @@ const PinnedSection = ({
           aria-expanded={isExpanded}
         >
           <span className="truncate select-none">{localize('com_ui_pinned')}</span>
-          {/* The reveal and the turn sit on a wrapper: the icon owns its own motion. */}
           <span
             aria-hidden="true"
             className={cn(
@@ -744,7 +747,7 @@ const PinnedSection = ({
               isExpanded ? '' : '-rotate-90 rtl:rotate-90',
             )}
           >
-            <SidebarIcon icon={ChevronDown} className="h-3 w-3" />
+            <ChevronDown className="h-3 w-3" />
           </span>
         </button>
       </div>

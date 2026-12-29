@@ -171,6 +171,50 @@ it('never grants generation admission from a copy whose fact acknowledgment was 
     expect(fork).toHaveBeenCalledTimes(1);
   }));
 
+it.each([
+  { receiptDays: undefined, kept: 7 },
+  { receiptDays: 30, kept: 30 },
+])('keeps the receipt for $kept days when set to $receiptDays', ({ receiptDays, kept }) =>
+  tenantStorage.run(scope, async () => {
+    const request = draft();
+    const { id } = await fixture().service().issue(scope, request);
+    const record = jest.fn(stores[0].record);
+    const before = Date.now();
+    await createSessionHandoff({
+      store: { ...stores[0], record },
+      authorize: async () => ({}),
+      fork: async () => copied,
+      logger: { error: jest.fn() },
+      receiptDays,
+    }).copy(scope, id, request.input);
+
+    const dates = record.mock.calls[0][4];
+    expect(dates.deadline).toEqual(request.expiresAt);
+    const days = (dates.keepUntil.getTime() - before) / (24 * 60 * 60_000);
+    expect(days).toBeGreaterThanOrEqual(kept);
+    expect(days).toBeLessThan(kept + 0.01);
+  }),
+);
+
+it('refuses to replay a recorded copy once the proposal has expired', () =>
+  tenantStorage.run(scope, async () => {
+    const { service, fork } = fixture();
+    const request = draft();
+    const { id } = await service().issue(scope, request);
+    await expect(service().copy(scope, id, request.input)).resolves.toMatchObject({
+      status: 'copied',
+    });
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(request.expiresAt.getTime());
+    try {
+      await expect(service().prepare(scope, id, request.input)).resolves.toEqual({
+        status: 'denied',
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(fork).toHaveBeenCalledTimes(1);
+  }));
+
 it('does not call the fork when live scope is revoked after claim or the intent expires', () =>
   tenantStorage.run(scope, async () => {
     const { service, fork, authorize } = fixture();
@@ -245,19 +289,20 @@ it('binds only the copied anchor and settles only the exact bound turn', () =>
     const request = draft();
     const { id } = await handoff.issue(scope, request);
     const prepared = await handoff.prepare(scope, id, request.input);
-    if (prepared.status !== 'copied' || prepared.admission == null) {
+    if (prepared.status !== 'copied' || prepared.confirmed == null) {
       throw new Error('Expected a newly acknowledged copy');
     }
     expect(prepared.fact).toEqual(copied);
+    const admission = handoff.admit(scope, prepared.confirmed);
     await expect(
-      prepared.admission.bind(
+      admission.bind(
         scope,
         request.input,
         { ...turn, parentMessageId: 'tip' },
         new AbortController().signal,
       ),
     ).rejects.toMatchObject({ code: 'HANDOFF_NOT_ADMITTED' });
-    const { settle } = await prepared.admission.bind(
+    const { settle } = await admission.bind(
       scope,
       request.input,
       turn,
@@ -275,7 +320,7 @@ it('binds only the copied anchor and settles only the exact bound turn', () =>
       admission: { status: 'settled' },
     });
     await expect(
-      prepared.admission.bind(scope, request.input, turn, new AbortController().signal),
+      admission.bind(scope, request.input, turn, new AbortController().signal),
     ).rejects.toMatchObject({ code: 'HANDOFF_NOT_ADMITTED' });
     const replay = await service(stores[1]).prepare(scope, id, request.input);
     expect(replay).toEqual({ status: 'copied', fact: copied });
@@ -301,11 +346,13 @@ it.each(['lost acknowledgment', 'revoked authority', 'abort'] as const)(
       const request = draft();
       const { id } = await handoff.issue(scope, request);
       const prepared = await handoff.prepare(scope, id, request.input);
-      if (prepared.status !== 'copied' || prepared.admission == null) {
+      if (prepared.status !== 'copied' || prepared.confirmed == null) {
         throw new Error('Expected a newly acknowledged copy');
       }
       await expect(
-        prepared.admission.bind(scope, request.input, turn, controller.signal),
+        handoff
+          .admit(scope, prepared.confirmed)
+          .bind(scope, request.input, turn, controller.signal),
       ).rejects.toMatchObject({ code: 'HANDOFF_NOT_ADMITTED' });
       await expect(stores[1].read(scope, id)).resolves.toMatchObject({
         admission: { status: 'bound' },
@@ -315,6 +362,26 @@ it.each(['lost acknowledgment', 'revoked authority', 'abort'] as const)(
       expect(fork).toHaveBeenCalledTimes(1);
     }),
 );
+
+it('admits the redacted text its turn was confirmed with, and no other', () =>
+  tenantStorage.run(scope, async () => {
+    const handoff = fixture().service();
+    const request = draft();
+    const { id } = await handoff.issue(scope, request);
+    const prepared = await handoff.prepare(scope, id, request.input, 'Redacted');
+    if (prepared.status !== 'copied' || prepared.confirmed == null) {
+      throw new Error('Expected a newly acknowledged copy');
+    }
+    /** Another process can go on with what was confirmed, and never needs the original. */
+    const confirmed = JSON.parse(JSON.stringify(prepared.confirmed));
+    expect(JSON.stringify(confirmed)).not.toContain(request.input);
+    const admission = fixture().service(stores[1]).admit(scope, confirmed);
+    const { signal } = new AbortController();
+    await expect(admission.bind(scope, request.input, turn, signal)).rejects.toMatchObject({
+      code: 'HANDOFF_NOT_ADMITTED',
+    });
+    await expect(admission.bind(scope, 'Redacted', turn, signal)).resolves.toMatchObject({ id });
+  }));
 
 it('keeps a recorded copy unconfirmed if authority is lost after copying', () =>
   tenantStorage.run(scope, async () => {
@@ -344,11 +411,11 @@ it.each([
       const request = draft();
       const { id } = await handoff.issue(scope, request);
       const prepared = await handoff.prepare(scope, id, request.input);
-      if (prepared.status !== 'copied' || prepared.admission == null)
+      if (prepared.status !== 'copied' || prepared.confirmed == null)
         throw new Error('No admission');
       const begin = jest.fn(async () => {});
       const bound = createHandoffTurn(
-        prepared.admission,
+        handoff.admit(scope, prepared.confirmed),
         { userId: scope.userId, tenantId },
         request.input,
         { ...turn, clientRequestId: id },

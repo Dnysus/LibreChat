@@ -8,12 +8,14 @@ const {
   enrichRemoteAgentPrincipals,
   createPrincipalSearch,
   backfillRemoteAgentPermissions,
-  runAuditedPermissionUpdate,
-  permissionErrorCode,
+  permissionErrorBody,
   getInsightsPrincipalState,
   maskAgentInsightsBit,
   sanitizeInsightsPermissionPrincipals,
   validateInsightsPermissionUpdates,
+  runPermissionUpdate,
+  refuseOwnerChange,
+  getDirectoryAuthContext,
 } = require('@librechat/api');
 const {
   bulkUpdateResourcePermissions,
@@ -27,6 +29,7 @@ const {
   entraIdPrincipalFeatureEnabled,
   searchEntraIdPrincipals,
 } = require('~/server/services/GraphApiService');
+const projectSharing = require('~/server/services/Projects/sharing');
 const db = require('~/models');
 const { invalidateCodeEnvironmentConfigCache } = require('~/server/services/Config');
 
@@ -102,24 +105,15 @@ const updateResourcePermissions = async (req, res) => {
       });
     }
 
-    // Prepare authentication context for enhanced group member fetching
-    const useEntraId = entraIdPrincipalFeatureEnabled(req.user);
-    const authHeader = req.headers.authorization;
-    const accessToken =
-      authHeader && authHeader.startsWith('Bearer ') ? authHeader.substring(7) : null;
-    const authContext =
-      useEntraId && accessToken
-        ? {
-            accessToken,
-            sub: req.user.openidId,
-          }
-        : null;
-
     const validatedPrincipals = await preparePermissionPrincipals(
       updatedPrincipals,
-      authContext,
+      getDirectoryAuthContext(req.user, entraIdPrincipalFeatureEnabled),
       req.config,
     );
+
+    if (refuseOwnerChange(res, req.fixedOwner, validatedPrincipals)) {
+      return;
+    }
 
     // Add removed principals
     if (removedList.length > 0) {
@@ -134,30 +128,30 @@ const updateResourcePermissions = async (req, res) => {
       });
     }
 
-    const results = await runAuditedPermissionUpdate({
+    const results = await runPermissionUpdate({
       req,
       resourceType,
       resourceId,
-      deps: {
+      listing: {
+        syncListingVisibility: (id, attempts, fence) =>
+          db.syncListingVisibility(id, attempts, fence),
+        preserveInstallGrants: db.preserveInstallGrants,
+        lowerListingVisibility: (id, options) => db.lowerListingVisibility(id, options),
+      },
+      audit: {
         recordAuditEntries: db.recordAuditEntries,
         recordAuditEntry: db.recordAuditEntry,
         getAgent: db.getAgent,
         logger,
       },
-      update: (beforeWrite, afterWrite) =>
+      write: (options) =>
         bulkUpdateResourcePermissions({
           resourceType,
           resourceId,
-          maxWriteAttempts: req.config?.config?.permissions?.maxWriteAttempts,
-          leaseTtlMs: req.config?.config?.permissions?.leaseTtlMs,
-          leaseWaitMs: req.config?.config?.permissions?.leaseWaitMs,
-          leasePollMs: req.config?.config?.permissions?.leasePollMs,
-          leaseIndexBuildWaitMs: req.config?.config?.permissions?.leaseIndexBuildWaitMs,
           updatedPrincipals: validatedPrincipals,
           revokedPrincipals,
           grantedBy: userId,
-          beforeWrite,
-          afterWrite,
+          ...options,
         }),
     });
 
@@ -168,6 +162,8 @@ const updateResourcePermissions = async (req, res) => {
         logger.error('[PermissionsController] code environment cache invalidation failed:', error);
       });
     }
+
+    await projectSharing.withdraw({ resourceType, resourceId, revoked: results.revoked });
 
     const isAgentResource =
       resourceType === ResourceType.AGENT || resourceType === ResourceType.REMOTE_AGENT;
@@ -201,8 +197,7 @@ const updateResourcePermissions = async (req, res) => {
     logger.error('Error updating resource permissions:', error);
     res.status(error.statusCode ?? 400).json({
       error: 'Failed to update permissions',
-      details: error.message,
-      ...permissionErrorCode(error),
+      ...permissionErrorBody(error),
     });
   }
 };
@@ -302,6 +297,11 @@ const getResourcePermissions = async (req, res) => {
       backfillRemoteAgentPermissions(enricherDeps, resourceId, enrichResult.entriesToBackfill);
     }
 
+    principals = await projectSharing.withOwner(
+      { resourceType, resourceId, viewer: req.user },
+      principals,
+    );
+
     // Return response in format expected by frontend
     const response = {
       resourceType,
@@ -318,7 +318,6 @@ const getResourcePermissions = async (req, res) => {
     logger.error('Error getting resource permissions principals:', error);
     res.status(500).json({
       error: 'Failed to get permissions principals',
-      details: error.message,
     });
   }
 };
@@ -346,7 +345,6 @@ const getResourceRoles = async (req, res) => {
     logger.error('Error getting resource roles:', error);
     res.status(500).json({
       error: 'Failed to get roles',
-      details: error.message,
     });
   }
 };
@@ -362,12 +360,10 @@ const getUserEffectivePermissions = async (req, res) => {
 
     const { id: userId } = req.user;
 
-    const permissionBits = await getEffectivePermissions({
-      userId,
-      role: req.user.role,
-      resourceType,
-      resourceId,
-    });
+    const permissionBits = await projectSharing.permissions(
+      { resourceType, resourceId, viewer: req.user },
+      () => getEffectivePermissions({ userId, role: req.user.role, resourceType, resourceId }),
+    );
 
     res.status(200).json({
       permissionBits: maskAgentInsightsBit({
@@ -380,7 +376,6 @@ const getUserEffectivePermissions = async (req, res) => {
     logger.error('Error getting user effective permissions:', error);
     res.status(500).json({
       error: 'Failed to get effective permissions',
-      details: error.message,
     });
   }
 };
@@ -444,7 +439,6 @@ const getAllEffectivePermissions = async (req, res) => {
     logger.error('Error getting all effective permissions:', error);
     res.status(500).json({
       error: 'Failed to get all effective permissions',
-      details: error.message,
     });
   }
 };

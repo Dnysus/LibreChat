@@ -18,6 +18,7 @@ import { extractMessageContent } from '~/protection/adapters/messages';
 import { buildResponse, createResponseTracker } from '../handlers';
 import { createResponseAccountingCollector } from '../accounting';
 import { buildRunToolSet } from '~/agents/tools';
+import { submittedFiles } from '../replayItem';
 
 describe('Responses storage intent validation', () => {
   it.each(['false', 'true', null, 0, 1, {}, []].map((store) => [store]))(
@@ -580,8 +581,13 @@ describe('convertInputToMessages', () => {
     ];
     const result = convertInputToMessages(input);
     expect(result).toEqual([
-      { role: 'user', content: [{ type: 'text', text: '[File: report.pdf]' }] },
+      {
+        role: 'user',
+        content: [{ type: 'text', text: '[File: report.pdf]' }],
+        [submittedFiles]: [{ file_id: 'f_123', part: 0 }],
+      },
     ]);
+    expect(JSON.stringify(result)).not.toContain('f_123');
   });
 
   it('uses "unknown" for input_file without filename', () => {
@@ -594,8 +600,13 @@ describe('convertInputToMessages', () => {
     ];
     const result = convertInputToMessages(input);
     expect(result).toEqual([
-      { role: 'user', content: [{ type: 'text', text: '[File: unknown]' }] },
+      {
+        role: 'user',
+        content: [{ type: 'text', text: '[File: unknown]' }],
+        [submittedFiles]: [{ file_id: 'f_123', part: 0 }],
+      },
     ]);
+    expect(JSON.stringify(result)).not.toContain('f_123');
   });
 
   // ── Null / undefined filtering ─────────────────────────────────────
@@ -609,6 +620,29 @@ describe('convertInputToMessages', () => {
     ] as unknown as InputItem[];
     const result = convertInputToMessages(input);
     expect(result).toEqual([{ role: 'user', content: [{ type: 'text', text: 'valid' }] }]);
+  });
+
+  it('notes the place of each file in the content that is stored', () => {
+    const input = [
+      {
+        type: 'message',
+        role: 'user',
+        content: [
+          null,
+          { type: 'input_text', text: 'Compare' },
+          { type: 'input_image', file_id: 'f_1' },
+          { type: 'input_file', file_id: 'f_2', filename: 'b.pdf' },
+          { type: 'input_image', file_id: 'f_1' },
+        ],
+      },
+    ] as unknown as InputItem[];
+    const [message] = convertInputToMessages(input);
+    expect(message[submittedFiles]).toEqual([
+      { file_id: 'f_1', part: 1 },
+      { file_id: 'f_2', part: 2 },
+      { file_id: 'f_1', part: 3 },
+    ]);
+    expect(message.content[2]).toEqual({ type: 'text', text: '[File: b.pdf]' });
   });
 
   // ── Missing text field defaults to empty string ────────────────────
@@ -880,6 +914,7 @@ describe('tool call argument attribution', () => {
 
     handlers.on_run_step.handle('on_run_step', {
       id: 'step_1',
+      roundId: 'model-round',
       stepDetails: { type: 'tool_calls', tool_calls: [{ id: 'call_a', name: 'submit_sql' }] },
     });
     /* A later call of the batch has no run step of its own; its continuation lands on a step the
@@ -905,8 +940,8 @@ describe('tool call argument attribution', () => {
     });
 
     expect([...aggregator.toolCalls.values()]).toEqual([
-      { id: 'call_a', name: 'submit_sql', arguments: '{"sql":"SELECT 1"}' },
-      { id: 'call_b', name: 'submit_sql', arguments: '{"sql":"SELECT 2"}' },
+      { id: 'call_a', name: 'submit_sql', roundId: 'model-round', arguments: '{"sql":"SELECT 1"}' },
+      { id: 'call_b', name: 'submit_sql', roundId: 'model-round', arguments: '{"sql":"SELECT 2"}' },
     ]);
   });
 
@@ -1519,9 +1554,24 @@ describe('nullable numeric request controls', () => {
     ['temperature', true],
     ['temperature', {}],
     ['temperature', []],
+    ['top_p', 1.1],
+    ['top_p', '1'],
+    ['presence_penalty', -2.1],
+    ['frequency_penalty', 2.1],
+    ['reasoning', { effort: 'enormous' }],
+    ['reasoning', { effort: 3 }],
+    ['timezone', 'Nowhere/Town'],
   ])('rejects malformed %s=%p', (field, value) => {
     expect(validateResponseRequest({ ...base, [field]: value })).toMatchObject({ valid: false });
   });
+
+  it.each([undefined, null, {}, { effort: null }, { effort: 'low' }, { effort: 'max' }])(
+    'accepts the reasoning %j',
+    (reasoning) => {
+      const request = { ...base, reasoning };
+      expect(validateResponseRequest(request)).toEqual({ valid: true, request });
+    },
+  );
 
   it('preserves omitted controls and does not mutate the caller request', () => {
     const request = Object.freeze({ ...base });
@@ -1638,5 +1688,87 @@ describe('Responses event handlers MCP identity capture', () => {
     expect(aggregator.mcpServerNames.get('call_1')).toBe('bar');
     expect(aggregator.mcpServerNames.get('call_2')).toBe('Connector__Company');
     expect(aggregator.mcpServerNames.has('call_client')).toBe(false);
+  });
+});
+
+describe('a stream whose run fails', () => {
+  const open = () => {
+    const frames: string[] = [];
+    const res = {
+      writableEnded: false,
+      write: (frame: string) => frames.push(frame) > 0,
+      end: () => {
+        res.writableEnded = true;
+      },
+    };
+    const tracker = createResponseTracker();
+    const { handlers, failStream, finalizeStream } = createResponsesEventHandlers({
+      res: res as unknown as ServerResponse,
+      context: { responseId: 'resp_1', model: 'agent', createdAt: 1 },
+      tracker,
+    });
+    const events = () =>
+      frames
+        .filter((frame) => frame.startsWith('data: {'))
+        .map((frame) => JSON.parse(frame.slice('data: '.length)));
+    return { res, frames, handlers, failStream, finalizeStream, events };
+  };
+  const failure = { message: 'Not now', code: 'busy' };
+
+  const think = ({ handlers }: ReturnType<typeof open>) =>
+    handlers.on_reasoning_delta.handle('on_reasoning_delta', {
+      delta: { content: [{ type: 'think', think: 'Hm' }] },
+    });
+  const call = ({ handlers }: ReturnType<typeof open>) => {
+    handlers.on_run_step.handle('on_run_step', {
+      id: 'step',
+      stepDetails: { type: 'tool_calls', tool_calls: [{ id: 'call_1', name: 'search' }] },
+    });
+    handlers.on_run_step_delta.handle('on_run_step_delta', {
+      id: 'step',
+      delta: { type: 'tool_calls', tool_calls: [{ id: 'call_1', args: '{"q":', index: 0 }] },
+    });
+  };
+
+  it.each([
+    ['reasoning', think, { type: 'reasoning', content: [{ text: 'Hm' }] }],
+    ['a tool call', call, { type: 'function_call', call_id: 'call_1', arguments: '{"q":' }],
+  ])('keeps %s that was still open, as incomplete', (_name, begin, item) => {
+    const stream = open();
+    begin(stream);
+    stream.failStream(failure);
+
+    const events = stream.events();
+    expect(events[events.length - 1]).toMatchObject({
+      type: 'response.failed',
+      response: {
+        id: 'resp_1',
+        status: 'failed',
+        error: { type: 'server_error', ...failure },
+        output: [{ ...item, status: 'incomplete' }],
+      },
+    });
+  });
+
+  it('names the type as the code where there is none', () => {
+    const { failStream, events } = open();
+    failStream({ type: 'invalid_request', message: 'No' });
+    expect(events()[0].response.error).toEqual({
+      type: 'invalid_request',
+      message: 'No',
+      code: 'invalid_request',
+    });
+  });
+
+  it.each(['failed', 'completed'] as const)('has one end when it has %s before', (before) => {
+    const { res, frames, failStream, finalizeStream } = open();
+    if (before === 'failed') failStream(failure);
+    else finalizeStream();
+    const written = frames.length;
+    // The end of the connection must not be what hides a second event.
+    res.writableEnded = false;
+    failStream(failure);
+    expect(frames).toHaveLength(written);
+    expect(res.writableEnded).toBe(true);
   });
 });

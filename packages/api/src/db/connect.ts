@@ -1,4 +1,4 @@
-import { logger } from '@librechat/data-schemas';
+import { logger, cleanMongoUri, mongoQueryStart } from '@librechat/data-schemas';
 import { optionalEnabled } from '~/utils/common';
 
 /** Applied when `MONGO_MAX_IDLE_TIME_MS` is unset or invalid and the URI does not set `maxIdleTimeMS`. */
@@ -16,10 +16,22 @@ export interface MongoConnectionOptions {
   waitQueueTimeoutMS?: number;
   autoIndex?: boolean;
   autoCreate?: boolean;
+  /** Has the driver report every command. Large results are then decoded twice. */
+  monitorCommands?: boolean;
 }
 
 export interface MongoConnectionLike {
   readonly readyState: number;
+  readonly config?: { autoCreate?: boolean; autoIndex?: boolean };
+  readonly models?: Readonly<
+    Record<
+      string,
+      {
+        schema: { options: { autoCreate?: boolean | null } };
+        createCollection(): Promise<unknown>;
+      }
+    >
+  >;
   on(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
@@ -72,7 +84,7 @@ function uriHasQueryParam(uri: string | undefined, paramName: string): boolean {
   if (!uri) {
     return false;
   }
-  const queryStart = uri.indexOf('?');
+  const queryStart = mongoQueryStart(uri);
   if (queryStart === -1) {
     return false;
   }
@@ -133,6 +145,29 @@ export function buildMongoConnectionOptions(
   };
 }
 
+/**
+ * Secondary reads can implicitly disable both Mongoose defaults. Passing true
+ * to connect instead is rejected. DocumentDB needs even empty collections to
+ * exist before a transaction touches them, including retention-only updates.
+ */
+async function prepareCollections(connection: MongoConnectionLike, opts: MongoConnectionOptions) {
+  if (connection.config?.autoIndex === false && opts.autoIndex === undefined) {
+    logger.warn(
+      '[connectDb] Mongoose disabled automatic indexing. Check readPreference and verify schema indexes on the primary before serving traffic.',
+    );
+  }
+  if (connection.config?.autoCreate !== false || opts.autoCreate !== undefined) {
+    return;
+  }
+
+  // Model.createCollection handles existing collections and concurrent creation.
+  await Promise.all(
+    Object.values(connection.models ?? {})
+      .filter((model) => model.schema.options.autoCreate == null)
+      .map((model) => model.createCollection()),
+  );
+}
+
 function attachConnectionListeners(connection: MongoConnectionLike): void {
   const target = connection as MongoConnectionLike & { [LISTENERS_ATTACHED]?: boolean };
   if (target[LISTENERS_ATTACHED]) {
@@ -166,11 +201,14 @@ export function createMongoConnector<TConn extends MongoConnectionLike = MongoCo
   uri,
   env,
   cacheHost,
-}: MongoConnectorConfig<TConn>): () => Promise<TConn> {
+}: MongoConnectorConfig<TConn>): (
+  extra?: Pick<MongoConnectionOptions, 'monitorCommands'>,
+) => Promise<TConn> {
   if (!uri) {
     throw new Error('Please define the MONGO_URI environment variable');
   }
 
+  const address = cleanMongoUri(uri);
   const host: { mongoose?: MongoConnectionCache<TConn> } = cacheHost ?? {};
   if (!host.mongoose) {
     host.mongoose = { conn: null, promise: null };
@@ -179,7 +217,7 @@ export function createMongoConnector<TConn extends MongoConnectionLike = MongoCo
 
   attachConnectionListeners(mongoose.connection);
 
-  return async function connectDb(): Promise<TConn> {
+  return async function connectDb(extra): Promise<TConn> {
     if (cached.conn && cached.conn.readyState === 1) {
       return cached.conn;
     }
@@ -190,19 +228,22 @@ export function createMongoConnector<TConn extends MongoConnectionLike = MongoCo
     }
 
     if (!cached.promise) {
-      const opts = buildMongoConnectionOptions(env ?? process.env, uri);
+      const opts = { ...buildMongoConnectionOptions(env ?? process.env, address), ...extra };
       logger.info('Mongo Connection options');
       logger.info(JSON.stringify(opts, null, 2));
       mongoose.set('strictQuery', true);
-      const pending = mongoose.connect(uri, opts).then(
-        (client) => client.connection,
-        (err) => {
+      const pending = mongoose
+        .connect(address, opts)
+        .then(async ({ connection }) => {
+          await prepareCollections(connection, opts);
+          return connection;
+        })
+        .catch((err) => {
           if (cached.promise === pending) {
             cached.promise = null;
           }
           throw err;
-        },
-      );
+        });
       cached.promise = pending;
     }
 

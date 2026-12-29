@@ -1,8 +1,4 @@
-import { createElement } from 'react';
-import { Bot, SquarePen } from 'lucide-react';
-import { render } from '@testing-library/react';
 import { installIconMotion } from './controller';
-import { ActionIcon } from './ActionIcon';
 
 function animationMock() {
   return {
@@ -43,9 +39,9 @@ const fire = (target: Element, type: string, extra = {}) => {
   Object.assign(event, { pointerType: 'mouse', button: 0, relatedTarget: null, ...extra });
   target.dispatchEvent(event);
 };
-function control(icon = 'search', scoped = true) {
+function control(icon = 'log-out', scoped = true) {
   const button = document.createElement('button');
-  if (scoped) button.setAttribute('data-icon-motion-scope', 'sidebar');
+  if (scoped) button.setAttribute('data-icon-motion-scope', 'account-menu');
   button.innerHTML = `<svg class="lucide lucide-${icon}"><path d="M21 21l-4-4"/><circle cx="11" cy="11" r="8"/></svg>`;
   document.body.append(button);
   return button;
@@ -86,34 +82,31 @@ it('does no animation work until an applicable control is engaged', () => {
 });
 
 it('keeps unscoped icons static on hover, focus and press, including explicit recipes', () => {
-  const button = control('search', false);
+  const button = control('log-out', false);
   fire(button, 'pointerover');
   button.focus();
   fire(button, 'pointerdown');
   button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  button.querySelector('svg')!.setAttribute('data-icon-motion', 'custom-regenerate');
+  button.querySelector('svg')!.setAttribute('data-icon-motion', 'custom-gear');
   fire(button, 'pointerover');
   expect(animations).toHaveLength(0);
 });
 
-it.each(['sidebar', 'account-menu', 'temporary-chat'])(
-  'animates controls inside the %s scope',
-  (scope) => {
-    const root = document.createElement('div');
-    root.setAttribute('data-icon-motion-scope', scope);
-    document.body.append(root);
-    const button = control('search', false);
-    root.append(button);
-    fire(button, 'pointerover');
-    expect(animations).toHaveLength(2);
-  },
-);
+it('animates controls inside a scope', () => {
+  const root = document.createElement('div');
+  root.setAttribute('data-icon-motion-scope', 'account-menu');
+  document.body.append(root);
+  const button = control('log-out', false);
+  root.append(button);
+  fire(button, 'pointerover');
+  expect(animations).toHaveLength(2);
+});
 
 it('requires a portal to opt in separately from its trigger', () => {
   const trigger = control();
   const portal = document.createElement('div');
   document.body.append(portal);
-  const item = control('search', false);
+  const item = control('log-out', false);
   item.setAttribute('role', 'menuitem');
   portal.append(item);
   fire(item, 'pointerover');
@@ -137,9 +130,9 @@ it('preserves opt-outs inside an allowed scope', () => {
 
 it.each(['remove scope', 'move outside'])('cancels active motion on %s', async (change) => {
   const root = document.createElement('div');
-  root.setAttribute('data-icon-motion-scope', 'sidebar');
+  root.setAttribute('data-icon-motion-scope', 'account-menu');
   document.body.append(root);
-  const button = control('search', false);
+  const button = control('log-out', false);
   root.append(button);
   fire(button, 'pointerover');
   expect(animations).toHaveLength(2);
@@ -153,14 +146,14 @@ it.each(['remove scope', 'move outside'])('cancels active motion on %s', async (
 
 it('refreshes ancestor observations when an active control moves between scoped containers', async () => {
   const scopeA = document.createElement('div');
-  scopeA.setAttribute('data-icon-motion-scope', 'sidebar');
+  scopeA.setAttribute('data-icon-motion-scope', 'account-menu');
   const scopeB = document.createElement('div');
   scopeB.setAttribute('data-icon-motion-scope', 'account-menu');
   const wrapperB = document.createElement('div');
   scopeB.append(wrapperB);
   document.body.append(scopeA, scopeB);
 
-  const button = control('search', false);
+  const button = control('log-out', false);
   scopeA.append(button);
   fire(button, 'pointerover');
   expect(animations).toHaveLength(2);
@@ -293,8 +286,8 @@ it('scopes MutationObserver away from documentElement subtree and ignores siblin
   const disconnectSpy = jest.spyOn(MutationObserver.prototype, 'disconnect');
   try {
     const aside = document.createElement('aside');
-    aside.setAttribute('data-icon-motion-scope', 'sidebar');
-    const button = control('search', false);
+    aside.setAttribute('data-icon-motion-scope', 'account-menu');
+    const button = control('log-out', false);
     aside.append(button);
     const main = document.createElement('main');
     const stream = document.createElement('div');
@@ -340,17 +333,9 @@ it('scopes MutationObserver away from documentElement subtree and ignores siblin
 });
 
 it('applies transformOrigin and transformBox statically outside keyframes and restores prior styles', () => {
-  const { container } = render(
-    createElement(
-      'button',
-      { 'data-icon-motion-scope': 'sidebar' },
-      createElement(ActionIcon, { icon: SquarePen }),
-    ),
-  );
-  const button = container.querySelector('button')!;
-  const ink = button.querySelector<SVGPathElement>('[data-part="ink"]')!;
-  expect(ink.getAttribute('opacity')).toBe('0');
-  ink.style.transformOrigin = '1px 2px';
+  const button = control();
+  const circle = button.querySelector<SVGCircleElement>('circle')!;
+  circle.style.transformOrigin = '1px 2px';
 
   fire(button, 'pointerover');
   expect(animateCalls).toHaveLength(2);
@@ -358,40 +343,35 @@ it('applies transformOrigin and transformBox statically outside keyframes and re
     for (const frame of call.frames) {
       expect(frame).not.toHaveProperty('transformOrigin');
       expect(frame).not.toHaveProperty('transformBox');
-      expect(frame).not.toHaveProperty('strokeDashoffset');
     }
   }
-  expect(ink.style.transformOrigin).toBe('8px 17px');
-  expect(ink.style.transformBox).toBe('view-box');
+  expect(circle.style.transformOrigin).toBe('9px 12px');
+  expect(circle.style.transformBox).toBe('view-box');
 
   fire(button, 'pointerout');
-  expect(ink.style.transformOrigin).toBe('1px 2px');
-  expect(ink.style.transformBox).toBe('');
+  expect(circle.style.transformOrigin).toBe('1px 2px');
+  expect(circle.style.transformBox).toBe('');
 });
 
 it('re-applies static transformOrigin when a finished sibling gesture restarts on rapid re-entry', () => {
-  const { container } = render(
-    createElement('button', { 'data-icon-motion-scope': 'sidebar' }, createElement(Bot)),
-  );
-  const button = container.querySelector('button')!;
-  const antenna = button.querySelector<SVGPathElement>('svg > :nth-child(1)')!;
+  const button = control();
+  const circle = button.querySelector<SVGCircleElement>('circle')!;
 
   fire(button, 'pointerover');
-  expect(animations).toHaveLength(3);
-  expect(antenna.style.transformOrigin).toBe('12px 8px');
+  expect(animations).toHaveLength(2);
+  expect(circle.style.transformOrigin).toBe('9px 12px');
 
-  // Antenna finishes earlier than eyes, then user leaves and rapidly re-enters while eyes reverse.
+  // The circle's gesture finishes first, then the pointer leaves and re-enters at once.
   animations[0].currentTime = 500;
-  animations[1].currentTime = 500;
-  animations[2].currentTime = 480;
-  animations[2].playState = 'finished';
+  animations[1].currentTime = 950;
+  animations[1].playState = 'finished';
   fire(button, 'pointerout');
-  expect(animations[2].playState).toBe('idle');
-  expect(antenna.style.transformOrigin).toBe('');
+  expect(animations[1].playState).toBe('idle');
+  expect(circle.style.transformOrigin).toBe('');
 
   fire(button, 'pointerover');
-  expect(antenna.style.transformOrigin).toBe('12px 8px');
-  expect(antenna.style.transformBox).toBe('view-box');
+  expect(circle.style.transformOrigin).toBe('9px 12px');
+  expect(circle.style.transformBox).toBe('view-box');
 });
 
 it('degrades cleanly when WAAPI is unavailable or throws on a keyframe property', () => {
@@ -424,7 +404,7 @@ it('removes all listeners and animations on cleanup', () => {
 });
 
 it('supports portaled controls added after installation and isolates nested actions', () => {
-  const parent = control('bot');
+  const parent = control('archive');
   const child = control();
   parent.append(child);
   fire(child, 'pointerover');
@@ -441,33 +421,30 @@ it('cancels an exit before the first frame instead of auto-rewinding to the fina
 });
 
 it('recognizes aliased canonical Lucide class names', () => {
-  const button = control('settings2');
-  button.querySelector('svg')!.classList.add('lucide-settings-2');
+  const button = control('circle-help');
+  button.querySelector('svg')!.classList.add('lucide-circle-question-mark');
   fire(button, 'pointerover');
   expect(animations).toHaveLength(1);
 });
 
 it('cleans up a completed gesture with explicit timing offsets without replaying it backwards', () => {
-  const { container } = render(
-    createElement('button', { 'data-icon-motion-scope': 'sidebar' }, createElement(Bot)),
-  );
-  const button = container.querySelector('button')!;
+  const button = control();
   fire(button, 'pointerover');
   animations.forEach((animation) => {
-    animation.currentTime = 720;
+    animation.currentTime = 950;
     animation.playState = 'finished';
   });
   fire(button, 'pointerout');
   expect(animations.every((animation) => animation.playState === 'idle')).toBe(true);
 });
 
-it('settles a half regeneration turn without spinning backwards on exit', () => {
+it('settles a complete gear turn without spinning backwards on exit', () => {
   const button = control();
-  button.querySelector('svg')!.setAttribute('data-icon-motion', 'custom-regenerate');
+  button.querySelector('svg')!.setAttribute('data-icon-motion', 'custom-gear');
   fire(button, 'pointerover');
   expect(animations).toHaveLength(1);
   const animation = animations[0];
-  animation.currentTime = 950;
+  animation.currentTime = 1000;
   animation.playState = 'finished';
   fire(button, 'pointerout');
   expect(animation.playState).toBe('idle');
@@ -475,4 +452,84 @@ it('settles a half regeneration turn without spinning backwards on exit', () => 
   fire(button, 'pointerover');
   expect(animations).toHaveLength(2);
   expect(animations[1].currentTime).toBe(0);
+});
+
+describe('a held pose', () => {
+  const held = () => {
+    const button = control();
+    button.querySelector('svg')!.setAttribute('data-icon-motion', 'blocks');
+    return button;
+  };
+  const finish = (index: number) => {
+    animations[index].playState = 'finished';
+    animations[index].onfinish?.();
+  };
+
+  it('stays while the pointer does and returns from where the part is', () => {
+    const button = held();
+    fire(button, 'pointerover');
+    finish(0);
+    expect(animations[0].playState).toBe('finished');
+
+    const spy = jest.spyOn(window, 'getComputedStyle').mockReturnValue({
+      transform: 'matrix(1, 0, 0, 1, -2, 2)',
+    } as CSSStyleDeclaration);
+    fire(button, 'pointerout');
+    spy.mockRestore();
+
+    expect(animations[0].playState).toBe('idle');
+    expect(animateCalls[1].frames[0].transform).toBe('matrix(1, 0, 0, 1, -2, 2)');
+    expect(animateCalls[1].frames[1].transform).toBe(animateCalls[0].frames[0].transform);
+    expect(animations[1].updatePlaybackRate).not.toHaveBeenCalled();
+
+    finish(1);
+    expect(animations[1].playState).toBe('idle');
+    expect(button.querySelector('circle')!.hasAttribute('style')).toBe(false);
+  });
+
+  it('moves nothing when the pointer crosses within one frame', () => {
+    const button = held();
+    fire(button, 'pointerover');
+    fire(button, 'pointerout');
+    expect(animateCalls[1].frames[0].transform).toBe(animateCalls[1].frames[1].transform);
+    finish(1);
+    expect(animations.every((a) => a.playState === 'idle')).toBe(true);
+  });
+
+  it('keeps the pose through a click', () => {
+    const button = held();
+    fire(button, 'pointerover');
+    finish(0);
+    fire(button, 'pointerdown');
+    fire(button, 'pointerup');
+    expect(animations).toHaveLength(1);
+    expect(animations[0].playState).toBe('finished');
+  });
+
+  it('does not move under reduced motion, and lets go when it turns on', () => {
+    const button = held();
+    fire(button, 'pointerover');
+    reducedMedia.matches = true;
+    reducedMedia.addEventListener.mock.calls[0][1]();
+    expect(animations[0].playState).toBe('idle');
+    fire(button, 'pointerout');
+    fire(button, 'pointerover');
+    expect(animations).toHaveLength(1);
+  });
+});
+
+it('plays a one-time movement to its end after the pointer leaves', () => {
+  const button = control();
+  button.querySelector('svg')!.setAttribute('data-icon-motion', 'messages-square');
+  fire(button, 'pointerover');
+  animations.forEach((a) => {
+    a.currentTime = 90;
+  });
+  fire(button, 'pointerout');
+  expect(animations.every((a) => a.playState === 'running' && a.playbackRate === 1)).toBe(true);
+  animations.forEach((a) => {
+    a.playState = 'finished';
+    a.onfinish?.();
+  });
+  expect(animations.every((a) => a.playState === 'idle')).toBe(true);
 });

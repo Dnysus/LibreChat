@@ -1,9 +1,8 @@
 import { memo, useRef, useMemo, useEffect, useCallback, useContext, Fragment } from 'react';
 import { useStore } from 'jotai';
-import { ContentTypes, imageGenTools } from 'librechat-data-provider';
-import type { StoredContentPart, TAttachment } from 'librechat-data-provider';
+import { ContentTypes, imageGenTools, resolveDisplayToolCall } from 'librechat-data-provider';
+import type { StoredContentPart, TAttachment, UIResource } from 'librechat-data-provider';
 import type { NamedExoticComponent, ReactNode, ReactElement } from 'react';
-import type { ReasoningDisclosures, ToolDisclosures } from '../react/parts/disclosure';
 import type { ToolCallStepOwner, ToolCallStepOwners } from '../core/parts/owners';
 import type { ContentPartsProps, ContentPartsSlots } from './contentTypes';
 import type { ToolCallGroupExpansionState } from './parts/ToolCallGroup';
@@ -13,9 +12,9 @@ import type { MCPAppResourceOccurrence } from '../core/apps';
 import type { RenderIdentity } from '../core/parts/identity';
 import type { NestedContentRenderer } from './nested';
 import type { PartWithIndex } from '../core/content';
+import type { Reply } from '../react/parts/memory';
 import {
   isFileOutput,
-  partAgentId,
   partToolCallId,
   attachmentScopes,
   toolCallStepOwners,
@@ -49,7 +48,9 @@ import {
   groupSequentialToolCalls,
 } from '../core/parts/groups';
 import { attachmentRenderKey, buildAttachmentsByName, buildFilesByName } from '../core/media';
+import { NO_RESOURCES, addResources, selectToolCallUIResources } from '../core/apps';
 import { PreviewedToolCallPart, isPreviewedToolCallPart } from './parts/hydration';
+import { memberKeys, ReplyContext, useReplyMemory } from '../react/parts/memory';
 import { mapAttachments, partitionWorkspaceChanges } from '../core/attachments';
 import MemoryArtifacts, { hasMemoryArtifacts } from './parts/MemoryArtifacts';
 import { hasParallelLanes, parallelLaneGroups } from '../core/lanes';
@@ -59,19 +60,22 @@ import { AppSuppressionContext } from '../react/parts/apps';
 import ActivityPhaseGroup from './parts/ActivityPhaseGroup';
 import { sameItems, sameMap, sameSet } from '../core/same';
 import { hasPendingApprovalInPart } from '../core/pending';
+import { ResourceContext } from '../react/parts/resources';
 import { AGENT_STYLE_TOOLS } from '../core/parts/routing';
 import { HiddenAttachmentsContext } from './parts/media';
-import { selectToolCallUIResources } from '../core/apps';
+import { withoutQuietGuide } from '../core/parts/guide';
 import { blocksLiveFold } from './parts/phase/activity';
 import PendingSkillCall from './parts/PendingSkillCall';
 import { SearchContext } from '../react/parts/search';
 import { ParallelContentRenderer } from './Parallel';
 import { AttachmentGroup } from './parts/Attachment';
+import { ArtifactLinks } from './parts/ArtifactLink';
 import { MediaContext } from '../react/parts/media';
 import { MessageContext } from '../react/message';
 import ToolCallGroup from './parts/ToolCallGroup';
 import ApprovalProvider from './approval/context';
 import { NestedContentContext } from './nested';
+import { partKeys } from '../core/parts/keys';
 import { useShared } from '../react/shared';
 import Container from './parts/Container';
 import AgentUpdate from './AgentUpdate';
@@ -93,6 +97,12 @@ const sameAssignments = <K,>(
   a: ReadonlyMap<K, TAttachment[]>,
   b: ReadonlyMap<K, TAttachment[]>,
 ): boolean => sameMap(a, b, sameItems);
+
+const resourcesById = (attachments: TAttachment[] | undefined): ReadonlyMap<string, UIResource> => {
+  const index = new Map<string, UIResource>();
+  addResources(index, attachments);
+  return index;
+};
 
 const NO_SLOTS: ContentPartsSlots = {};
 const NO_ANSWERS: [] = [];
@@ -162,12 +172,8 @@ const PartWithContext = memo(function PartWithContext({
    *  own a live part — otherwise a phase from minutes ago keeps its reasoning
    *  shimmering and its peek scrolling while later phases stream. */
   const holdsCursor = isLastPart && isLast;
-  /** Position distinguishes provider-id reuse within a response. Neither the
-   *  final-only stepId nor messageId belongs in the card's disclosure identity. */
-  const toolDisclosureKey =
-    part.type === ContentTypes.TOOL_CALL
-      ? JSON.stringify([partAgentId(part) ?? '', partToolCallId(part), getPartKeyIndex(part, idx)])
-      : undefined;
+  /** Neither the final-only stepId nor messageId belongs in a panel's identity. */
+  const disclosureKey = useContext(ReplyContext)?.keyAt(getPartKeyIndex(part, idx));
 
   const renderPart = (renderedPart: StoredContentPart) => (
     <Part
@@ -186,7 +192,7 @@ const PartWithContext = memo(function PartWithContext({
 
   return (
     <MessageContext.Provider value={contextValue}>
-      <ToolDisclosureKeyContext.Provider value={toolDisclosureKey}>
+      <ToolDisclosureKeyContext.Provider value={disclosureKey}>
         {isPreviewedToolCallPart(part) ? (
           <PreviewedToolCallPart part={part}>{renderPart}</PreviewedToolCallPart>
         ) : (
@@ -268,6 +274,7 @@ const PhaseCard = memo(function PhaseCard({
 }: PhaseCardProps) {
   const disclosureStore = useStore();
   const reasoningDisclosures = useContext(ReasoningDisclosureContext);
+  const reply = useContext(ReplyContext);
   const { content } = segment;
   const live = segment.live === true;
   const segmentIndices = useMemo(
@@ -302,6 +309,7 @@ const PhaseCard = memo(function PhaseCard({
     live &&
     reasoningDisclosures != null &&
     !content.some((part) => part?.type === ContentTypes.TOOL_CALL);
+  const [firstKey] = reply == null ? [] : memberKeys(reply, content, segmentIndices);
   return (
     <ActivityPhaseGroup
       labelPart={segment.labelPart}
@@ -309,19 +317,23 @@ const PhaseCard = memo(function PhaseCard({
       attachments={attachments}
       renderAppViews={nested.slots?.renderAppViews}
       hasPendingApproval={hasPendingApproval}
-      onExpansionChange={
-        foldsReasoning
-          ? (expanded) => {
-              content.forEach((part, position) => {
-                if (part?.type !== ContentTypes.THINK) {
-                  return;
-                }
-                const index = getPartKeyIndex(part, segmentIndices[position]);
-                disclosureStore.set(reasoningDisclosure(reasoningDisclosures, index), expanded);
-              });
-            }
-          : undefined
-      }
+      onExpansionChange={(expanded) => {
+        reply?.memory.choose('phase', memberKeys(reply, content, segmentIndices), expanded);
+        if (!foldsReasoning) {
+          return;
+        }
+        content.forEach((part, position) => {
+          if (part?.type !== ContentTypes.THINK) {
+            return;
+          }
+          const index = getPartKeyIndex(part, segmentIndices[position]);
+          const key = reply?.keyAt(index) ?? index;
+          disclosureStore.set(reasoningDisclosure(reasoningDisclosures, key), expanded);
+        });
+      }}
+      wanted={() => reply?.memory.chosen('phase', memberKeys(reply, content, segmentIndices))}
+      focusName={firstKey == null ? undefined : `phase:${firstKey}`}
+      focusRows={() => (reply == null ? [] : memberKeys(reply, content, segmentIndices))}
       liveParts={live ? content : undefined}
       spanParts={segment.hasContent ? content : undefined}
       animateEntrance={animateEntrance}
@@ -429,8 +441,8 @@ const ContentPartsBody = memo(function ContentPartsBody({
     [attachmentMap, resolvedToolCallStepOwners, nestedAttachments, nestedFiles],
   );
   const effectiveIsSubmitting = isLatestMessage ? isSubmitting : false;
-  const localToolGroupExpansionRef = useRef(new Map<string, ToolCallGroupExpansionState>());
-  const expansionState = toolGroupExpansionState ?? localToolGroupExpansionRef.current;
+  const replyMemory = useContext(ReplyContext)?.memory;
+  const expansionState = toolGroupExpansionState ?? replyMemory?.groups;
   const fallbackScopeRef = useRef({ messageId, scope: 0 });
   /** Keys a phase card has already rendered under, by its computed key and by
    *  where its span starts. See `stableCardKey`. */
@@ -439,7 +451,8 @@ const ContentPartsBody = memo(function ContentPartsBody({
   if (fallbackScopeRef.current.messageId !== messageId) {
     if (!effectiveIsSubmitting) {
       fallbackScopeRef.current.scope += 1;
-      expansionState.clear();
+      /** A reply's own memory is per message already; a host's map is not. */
+      toolGroupExpansionState?.clear();
     }
     cardScopeRef.current += 1;
     /** Positions belong to one response, even when the next sibling is live.
@@ -502,7 +515,7 @@ const ContentPartsBody = memo(function ContentPartsBody({
     for (const [index, part] of (content ?? []).entries()) {
       if (part?.type !== ContentTypes.TOOL_CALL) continue;
       const call = part[ContentTypes.TOOL_CALL];
-      const name = call != null && 'name' in call ? call.name : '';
+      const name = call != null && 'name' in call ? (resolveDisplayToolCall(call).name ?? '') : '';
       // Image-generation tools own a specialized preview with generation details.
       if (imageGenTools.has(name) || AGENT_STYLE_TOOLS.has(name)) {
         continue;
@@ -660,10 +673,10 @@ const ContentPartsBody = memo(function ContentPartsBody({
   const handleGroupExpansionChange = useCallback(
     (groupId: string, state: ToolCallGroupExpansionState) => {
       if (!state.userOverride) {
-        expansionState.delete(groupId);
+        expansionState?.delete(groupId);
         return;
       }
-      expansionState.set(groupId, state);
+      expansionState?.set(groupId, state);
     },
     [expansionState],
   );
@@ -836,7 +849,7 @@ const ContentPartsBody = memo(function ContentPartsBody({
       workspaceAttachmentsPartitioned: true,
       laneGroups: messageLaneGroups,
       resumeAuthors,
-      toolGroupExpansionState: expansionState,
+      toolGroupExpansionState,
       toolGroupOccurrenceByIndex: resolvedToolGroupOccurrences,
       toolCallStepOwnersById: resolvedToolCallStepOwners,
       slots,
@@ -855,7 +868,7 @@ const ContentPartsBody = memo(function ContentPartsBody({
       showThinking,
       messageLaneGroups,
       resumeAuthors,
-      expansionState,
+      toolGroupExpansionState,
       resolvedToolGroupOccurrences,
       resolvedToolCallStepOwners,
       slots,
@@ -943,10 +956,12 @@ const ContentPartsBody = memo(function ContentPartsBody({
    *  placeholder) is the same waiting state as no content at all — route it
    *  through EmptyText instead of Markdown's flush initializing dot so both
    *  flows share the gated header-axis nudge. Never solitary mid-stream, so
-   *  empty TEXT after real parts keeps its flush in-flow cursor. */
-  const solitaryEmptyText = safeContent.length === 1 && isEmptyTextPart(safeContent[0]);
+   *  empty TEXT after real parts keeps its flush in-flow cursor. Counts the parts that are
+   *  there: a part the chat leaves out, such as a guide call, is a gap and shows nothing. */
+  const solitaryEmptyText =
+    sequentialParts.length === 1 && isEmptyTextPart(sequentialParts[0].part);
   const showEmptyCursor =
-    (safeContent.length === 0 || solitaryEmptyText) &&
+    (sequentialParts.length === 0 || solitaryEmptyText) &&
     effectiveIsSubmitting &&
     !cursorOwnedElsewhere;
   /** Skips trailing blank label reservations and empty provider placeholders,
@@ -999,7 +1014,7 @@ const ContentPartsBody = memo(function ContentPartsBody({
           lastContentIdx={lastContentIdx}
           groupAttachments={group.groupAttachments}
           sourceAttachments={group.sourceAttachments}
-          initialExpansionState={expansionState.get(groupId)}
+          initialExpansionState={expansionState?.get(groupId)}
           showThinking={showThinking}
           onExpansionChange={(state) => handleGroupExpansionChange(groupId, state)}
           labelPart={group.labelPart}
@@ -1008,7 +1023,17 @@ const ContentPartsBody = memo(function ContentPartsBody({
           renderAppViews={slots.renderAppViews}
         />,
       );
-      nodes.push(...renderFiles(group.parts.map(({ part }) => part)));
+      const calls = group.parts.map(({ part }) => part);
+      nodes.push(...renderFiles(calls));
+      if (!hideAttachments) {
+        nodes.push(
+          <ArtifactLinks
+            key={`artifacts-${groupId}`}
+            parts={calls}
+            isSubmitting={effectiveIsSubmitting}
+          />,
+        );
+      }
       return nodes;
     });
   };
@@ -1221,6 +1246,11 @@ const ContentPartsBody = memo(function ContentPartsBody({
                 absoluteIndexAt(segment.labelIndex) === lastContentIdx
           }
         />,
+        <ArtifactLinks
+          key={`artifacts-${cardKey}`}
+          parts={segment.content}
+          isSubmitting={effectiveIsSubmitting}
+        />,
         ...renderFiles(segment.content),
       ];
     });
@@ -1292,8 +1322,13 @@ const ContentPartsBody = memo(function ContentPartsBody({
  * into groups and activity phases, in columns where agents ran side by side.
  */
 export const ContentParts: NamedExoticComponent<ContentPartsProps> = memo(function ContentParts(
-  props: ContentPartsProps,
+  given: ContentPartsProps,
 ) {
+  /** What the person sees. Editing works on the message as it is stored. */
+  const props = useMemo(() => {
+    const shown = given.edit ? given.content : withoutQuietGuide(given.content);
+    return shown === given.content ? given : { ...given, content: shown };
+  }, [given]);
   const slots = props.slots ?? NO_SLOTS;
   /** What a part drawing parts of its own uses when the host names no renderer: this one, with
    *  the same slots, so a subagent's row draws the way the message around it does. */
@@ -1304,7 +1339,7 @@ export const ContentParts: NamedExoticComponent<ContentPartsProps> = memo(functi
       },
     [props.slots],
   );
-  const { renderApp, renderSources, renderWorkspaceChanges } = slots;
+  const { renderApp, renderAfter, renderResource, renderSources, renderWorkspaceChanges } = slots;
   const summarized = renderWorkspaceChanges != null;
   const useAppsEnabled = slots.useAppsEnabled ?? useAppsAllowed;
   const appsEnabled = useAppsEnabled() && renderApp != null;
@@ -1430,36 +1465,26 @@ export const ContentParts: NamedExoticComponent<ContentPartsProps> = memo(functi
     }),
     [messageId, conversationId, isSubmitting, isLatestMessage],
   );
-  const toolState = useRef<{
-    messageId: string;
-    conversationId: string | null | undefined;
-    disclosures: ToolDisclosures;
-  } | null>(null);
-  const previousToolState = toolState.current;
-  /** The optimistic assistant id ends in `_`. Finalization replaces it with
-   *  the server id, not a new response. Ordinary sibling/conversation switches
-   *  get a fresh map, even if a provider reuses the same tool-call ids. */
-  const finalizing =
-    previousToolState?.messageId.endsWith('_') === true &&
-    !messageId.endsWith('_') &&
-    isLatestMessage === true;
-  if (
-    previousToolState == null ||
-    previousToolState.conversationId !== conversationId ||
-    (previousToolState.messageId !== messageId && !finalizing)
-  ) {
-    toolState.current = { messageId, conversationId, disclosures: new Map() };
-  } else {
-    previousToolState.messageId = messageId;
-  }
-  const toolDisclosures = toolState.current!.disclosures;
-  const reasoningState = useRef<{ messageId: string; disclosures: ReasoningDisclosures } | null>(
-    null,
+  const memory = useReplyMemory(messageId, conversationId, isLatestMessage === true, props.content);
+  const keys = useRef<Map<number, string>>(new Map());
+  keys.current = useMemo(
+    () =>
+      partKeys(
+        props.content,
+        (position) =>
+          props.contentIndices?.[position] ?? position + (props.contentIndexOffset ?? 0),
+      ),
+    [props.content, props.contentIndices, props.contentIndexOffset],
   );
-  if (reasoningState.current?.messageId !== messageId) {
-    reasoningState.current = { messageId, disclosures: new Map() };
-  }
-  const reasoningDisclosures = reasoningState.current.disclosures;
+  /** Stable for the reply's life: every part reads it, and a streamed update must not redraw
+   *  the parts it did not touch. */
+  const reply = useMemo<Reply>(
+    () => ({
+      memory,
+      keyAt: (index) => keys.current.get(index) ?? JSON.stringify([index]),
+    }),
+    [memory],
+  );
   const appContent = useMemo(() => {
     if (!appsEnabled || renderApp == null || messageContent.atIndex.size === 0 || props.edit) {
       return null;
@@ -1553,37 +1578,67 @@ export const ContentParts: NamedExoticComponent<ContentPartsProps> = memo(functi
     () => ({ attachmentsByName, filesByName }),
     [attachmentsByName, filesByName],
   );
+  /** Published only for a host that draws resources; without it markdown leaves markers alone.
+   *  The message's own come first, so one that arrives mid-stream needs no conversation index. */
+  const ownResources = useShared(
+    useMemo(
+      () => (renderResource == null ? NO_RESOURCES : resourcesById(attachments)),
+      [renderResource, attachments],
+    ),
+    sameMap,
+  );
+  const resourceScope = useMemo(
+    () =>
+      renderResource == null
+        ? null
+        : {
+            render: renderResource,
+            messageId,
+            conversationId: conversationId ?? '',
+            resources: ownResources,
+          },
+    [renderResource, messageId, conversationId, ownResources],
+  );
   return (
     <NestedContentContext.Provider value={nested}>
-      <MessageContext.Provider value={messageContext}>
-        <MediaContext.Provider value={media}>
-          <ReasoningDisclosureContext.Provider value={reasoningDisclosures}>
-            <ToolDisclosureContext.Provider value={toolDisclosures}>
-              {!props.edit &&
-                renderSources != null &&
-                hasParallelLanes(props.content, props.laneGroups) && (
-                  <SearchContext.Provider value={{ searchResults: props.searchResults }}>
-                    {renderSources({ messageId, conversationId: conversationId || undefined })}
-                  </SearchContext.Provider>
-                )}
-              <SubagentAttachmentsContext.Provider value={nestedAttachments}>
-                {appContent ?? (
-                  <AppSuppressionContext.Provider key="body-0" value={suppressedAppAttachments}>
-                    <SoleToolContext.Provider value={undefined}>
-                      <ContentPartsBody
-                        {...props}
-                        mediaScope={appRenderScope}
-                        resumeAuthors={props.resumeAuthors ?? resumeAuthors}
-                        toolCallStepOwnersById={owners}
-                      />
-                    </SoleToolContext.Provider>
-                  </AppSuppressionContext.Provider>
-                )}
-              </SubagentAttachmentsContext.Provider>
-            </ToolDisclosureContext.Provider>
-          </ReasoningDisclosureContext.Provider>
-        </MediaContext.Provider>
-      </MessageContext.Provider>
+      <ReplyContext.Provider value={reply}>
+        <MessageContext.Provider value={messageContext}>
+          <MediaContext.Provider value={media}>
+            <ResourceContext.Provider value={resourceScope}>
+              <ReasoningDisclosureContext.Provider value={memory.reasoning}>
+                <ToolDisclosureContext.Provider value={memory.tools}>
+                  {!props.edit &&
+                    renderSources != null &&
+                    hasParallelLanes(props.content, props.laneGroups) && (
+                      <SearchContext.Provider value={{ searchResults: props.searchResults }}>
+                        {renderSources({ messageId, conversationId: conversationId || undefined })}
+                      </SearchContext.Provider>
+                    )}
+                  <SubagentAttachmentsContext.Provider value={nestedAttachments}>
+                    {appContent ?? (
+                      <AppSuppressionContext.Provider key="body-0" value={suppressedAppAttachments}>
+                        <SoleToolContext.Provider value={undefined}>
+                          <ContentPartsBody
+                            {...props}
+                            mediaScope={appRenderScope}
+                            resumeAuthors={props.resumeAuthors ?? resumeAuthors}
+                            toolCallStepOwnersById={owners}
+                          />
+                        </SoleToolContext.Provider>
+                      </AppSuppressionContext.Provider>
+                    )}
+                  </SubagentAttachmentsContext.Provider>
+                  {!props.edit &&
+                    !props.isCreatedByUser &&
+                    !props.isSubmitting &&
+                    isLatestMessage === true &&
+                    renderAfter?.({ content: props.content, messageId })}
+                </ToolDisclosureContext.Provider>
+              </ReasoningDisclosureContext.Provider>
+            </ResourceContext.Provider>
+          </MediaContext.Provider>
+        </MessageContext.Provider>
+      </ReplyContext.Provider>
     </NestedContentContext.Provider>
   );
 });

@@ -13,6 +13,7 @@ import { initializeWithAuthority, isCompletionTurn, placeRun } from './host';
 import { scheduleSubject } from '~/schedules/authorization/subject';
 import { parseRunTrigger, captureTrigger } from './trigger';
 import { createMCPRequestContext } from '~/mcp/request';
+import { asTurn } from '~/agents/chat/turn.helper';
 import { RunGrantPolicyError } from './policy';
 import { keySubject } from '~/apiKeys/grants';
 
@@ -87,7 +88,7 @@ function hosts() {
 function delivery(keyId = 'key-1') {
   return {
     user,
-    _isAgentTrigger: true,
+    ...asTurn({ triggered: true }),
     body: {
       agent_id: 'root-agent',
       clientRequestId: 'trigger_abc',
@@ -107,8 +108,7 @@ function delivery(keyId = 'key-1') {
 function scheduleFire() {
   return {
     user,
-    _isAgentTrigger: true,
-    _isScheduledFire: true,
+    ...asTurn({ triggered: true, scheduled: true }),
     body: {
       agent_id: 'root-agent',
       agentTrigger: {
@@ -132,7 +132,7 @@ function completion(
   const trigger = captureTrigger(began);
   return {
     user,
-    _isAgentTrigger: true,
+    ...asTurn({ triggered: true }),
     body: {
       agent_id: 'root-agent',
       conversationId: 'conversation',
@@ -176,6 +176,7 @@ it("puts a key's delivery under the key before the run initializes", async () =>
   expect(h.keyHost.resolve).toHaveBeenCalledWith({ req, executionContext, signal });
   expect(h.keyHost.execution.attach).toHaveBeenCalledWith(context, keyIdentity, 'invoke', false, {
     principal,
+    signal,
   });
   expect(h.built.schedule).toBe(0);
   expect(h.retain).not.toHaveBeenCalled();
@@ -428,7 +429,7 @@ it('initializes a delivery no subject started as it is', async () => {
   const h = hosts();
   const req = {
     user,
-    _isAgentTrigger: true,
+    ...asTurn({ triggered: true }),
     body: {
       agent_id: 'root-agent',
       conversationId: 'conversation',

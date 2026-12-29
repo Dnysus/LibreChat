@@ -7,6 +7,7 @@ jest.mock('@librechat/data-schemas', () => ({
 }));
 
 jest.mock('@librechat/agents', () => ({
+  ...jest.requireActual('@librechat/agents'),
   Providers: {
     XAI: 'xai',
     DEEPSEEK: 'deepseek',
@@ -123,7 +124,13 @@ jest.mock('@librechat/api', () => {
   const { withStoredUploadCleanup, recordAgentUpload } = jest.requireActual(
     '../../../../packages/api/src/files/orphan',
   );
+  const { uploadImageBuffer, saveBase64Image, isRagEnabled } = jest.requireActual('@librechat/api');
   return {
+    createToolValueReader: () => jest.fn(),
+    readChatTurnState: jest.requireActual('../../../../packages/api/src/agents/chat/state')
+      .readChatTurnState,
+    ...jest.requireActual('../../../../packages/api/src/files/owner'),
+    isRagEnabled,
     ...jest.requireActual('../../../../packages/api/src/files/storage'),
     ...jest.requireActual('../../../../packages/api/src/files/operations'),
     ...jest.requireActual('../../../../packages/api/src/files/finalize'),
@@ -131,12 +138,20 @@ jest.mock('@librechat/api', () => {
     ...jest.requireActual('../../../../packages/api/src/files/ocr'),
     ...jest.requireActual('../../../../packages/api/src/files/mistral/auth'),
     ...jest.requireActual('../../../../packages/api/src/files/mime'),
+    ...jest.requireActual('../../../../packages/api/src/files/upload/code'),
+    ...jest.requireActual('../../../../packages/api/src/files/upload/errors'),
+    extractContextText: jest.requireActual('../../../../packages/api/src/files/extract')
+      .extractContextText,
+    persistExtractedTextFile: jest.requireActual('../../../../packages/api/src/files/extract')
+      .persistExtractedTextFile,
+    uploadImageBuffer,
+    saveBase64Image,
     sanitizeFilename: jest.fn((n) => n),
     /** Grants both; these specs vary the capability set, not the role. */
     resolveToolRoleGrants: jest.fn(async () => ({ runCode: true, fileSearch: true })),
-    parseText: jest.fn().mockResolvedValue({ text: '', bytes: 0 }),
+    parseText: jest.fn().mockResolvedValue({ text: 'parsed text', bytes: 11 }),
     /** Stores no fallback text unless a test opts in; its own rules are covered in packages/api. */
-    resolveUploadFallbackText: jest.fn(async () => undefined),
+    resolveUploadFallback: jest.fn(async () => ({})),
     MAX_STORED_EXTRACTED_TEXT_BYTES: 15 * 1024 * 1024,
     processAudioFile: jest.fn(),
     extractInspectableFileText: jest.fn(async ({ extract }) => extract()),
@@ -146,7 +161,8 @@ jest.mock('@librechat/api', () => {
     getFileExtractionLogDetails,
     getSafeErrorMetadata,
     hasActiveFilePolicy,
-    inspectContent: jest.fn(),
+    abortOnClose: jest.fn(),
+    inspectLargeContent: jest.fn(),
     extractFileContent: jest.fn((input) => [input]),
     hasActiveFileFieldPolicy,
     contentFilterBlockResponse: jest.fn((finding) => ({
@@ -155,18 +171,20 @@ jest.mock('@librechat/api', () => {
       source: finding.source,
       field: finding.field,
     })),
-    sendUploadSuccess: jest.fn((res, sseStream, message, result) => {
+    sendUploadSuccess: jest.fn((res, sseStream, message, result, warning) => {
+      const payload = warning ? { message, ...result, warning } : { message, ...result };
       if (sseStream) {
-        sseStream.sendData({ message, ...result });
+        sseStream.sendData(payload);
         return;
       }
-      res.status(200).json({ message, ...result });
+      res.status(200).json(payload);
     }),
     getStorageMetadata: jest.fn(() => ({})),
     getRetentionExpiry,
     createCodeApiRateLimitBudget,
     getCodeApiUploadOptions,
     withCodeApiUploadRecovery,
+    createCodeApiUploadRegistry: () => ({ scopes: new Map() }),
     /** Mirrors the package helper; its own cases live in packages/api. */
     createRecordExists:
       (findFileById) =>
@@ -195,8 +213,9 @@ jest.mock('@librechat/api', () => {
       return getRetentionExpiry(req);
     }),
     sweepExpiredFiles: jest.fn().mockResolvedValue({ scanned: 0, deleted: 0, failed: 0 }),
-    startFileSweeps: jest.fn().mockReturnValue('sweep-interval'),
+    startFileSweeps: jest.fn().mockReturnValue({ stop: jest.fn().mockResolvedValue(undefined) }),
     isLeader: jest.fn().mockResolvedValue(true),
+    isShutdownInProgress: jest.fn().mockReturnValue(false),
   };
 });
 
@@ -219,6 +238,8 @@ jest.mock('~/models', () => ({
   releaseFileDeletion: jest.fn().mockResolvedValue(true),
   clearFileEmbeddings: jest.fn().mockResolvedValue(true),
   findFileById: jest.fn(),
+  deleteFile: jest.fn(),
+  isAgentTriggerPrincipalActive: jest.fn().mockResolvedValue(true),
   getConvo: jest.fn(),
   getExpiredFiles: jest.fn(),
   releaseHeldFiles: jest.fn(),
@@ -287,6 +308,7 @@ const { checkCapability } = require('~/server/services/Config');
 const { loadAuthValues } = require('~/server/services/Tools/credentials');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { uploadVectors } = require('./VectorDB/crud');
+const { uploadRegistry } = require('./Code/uploads');
 const { logger } = require('@librechat/data-schemas');
 const db = require('~/models');
 const {
@@ -300,11 +322,11 @@ const {
   filterFile,
 } = require('./process');
 const {
-  inspectContent,
+  abortOnClose,
+  inspectLargeContent,
   extractFileContent,
   processAudioFile,
   extractInspectableFileText,
-  assertExtractedTextInspectable,
   contentFilterBlockResponse,
   createCodeApiRateLimitBudget,
   getCodeApiUploadOptions,
@@ -342,7 +364,7 @@ const makeReq = ({
 } = {}) => ({
   user: { id: 'user-123', tenantId: 'tenant-a' },
   file: {
-    path: require('path').join(require('os').tmpdir(), 'upload.bin'),
+    path: require('path').join(require('os').tmpdir(), 'librechat-upload.bin'),
     originalname: 'upload.bin',
     filename: 'upload-uuid.bin',
     mimetype,
@@ -457,7 +479,7 @@ describe('processAgentFileUpload', () => {
         .mockResolvedValue({ text: 'extracted text', bytes: 42, filepath: 'doc://result' }),
     });
     mergeFileConfig.mockReturnValue(makeFileConfig());
-    inspectContent.mockReturnValue(null);
+    inspectLargeContent.mockReturnValue(null);
   });
 
   describe('content filtering for extracted context', () => {
@@ -469,15 +491,20 @@ describe('processAgentFileUpload', () => {
     };
 
     it('blocks extracted document text before agent-resource and file persistence', async () => {
-      inspectContent.mockReturnValueOnce(extractedTextFinding);
+      const { signal } = new AbortController();
+      abortOnClose.mockReturnValueOnce(signal);
+      inspectLargeContent.mockReturnValueOnce(extractedTextFinding);
       const req = makeReq({ filters });
 
       await processAgentFileUpload({ req, res: mockRes, metadata: makeMetadata() });
 
       expect(extractFileContent).toHaveBeenCalledWith({ extractedText: 'extracted text' });
-      expect(inspectContent).toHaveBeenCalledWith([{ extractedText: 'extracted text' }], {
-        filters,
-      });
+      expect(abortOnClose).toHaveBeenCalledWith(mockRes);
+      expect(inspectLargeContent).toHaveBeenCalledWith(
+        [{ extractedText: 'extracted text' }],
+        { filters },
+        signal,
+      );
       expect(contentFilterBlockResponse).toHaveBeenCalledWith(extractedTextFinding);
       expect(mockRes.status).toHaveBeenCalledWith(400);
       expect(mockRes.json).toHaveBeenCalledWith({
@@ -491,7 +518,7 @@ describe('processAgentFileUpload', () => {
     });
 
     it('emits a metadata-safe SSE error when extracted text is blocked after streaming starts', async () => {
-      inspectContent.mockReturnValueOnce(extractedTextFinding);
+      inspectLargeContent.mockReturnValueOnce(extractedTextFinding);
       const req = makeReq({ filters });
       const sseStream = { sendError: jest.fn() };
 
@@ -523,7 +550,7 @@ describe('processAgentFileUpload', () => {
         source: 'file',
         field: 'transcript',
       };
-      inspectContent.mockReturnValueOnce(transcriptFinding);
+      inspectLargeContent.mockReturnValueOnce(transcriptFinding);
       mergeFileConfig.mockReturnValue(makeFileConfig({ sttSupportedMimeTypes: ['audio/webm'] }));
       const sttService = {};
       const { STTService } = require('~/server/services/Files/Audio/STTService');
@@ -593,7 +620,7 @@ describe('processAgentFileUpload', () => {
 
       await processAgentFileUpload({ req, res: mockRes, metadata: makeMetadata() });
 
-      expect(inspectContent).not.toHaveBeenCalled();
+      expect(inspectLargeContent).not.toHaveBeenCalled();
       expect(db.addAgentResourceFile).toHaveBeenCalledTimes(1);
       expect(db.createFile).toHaveBeenCalledTimes(1);
     });
@@ -608,7 +635,7 @@ describe('processAgentFileUpload', () => {
 
       await processAgentFileUpload({ req, res: mockRes, metadata: makeMetadata() });
 
-      expect(inspectContent).not.toHaveBeenCalled();
+      expect(inspectLargeContent).not.toHaveBeenCalled();
       expect(db.addAgentResourceFile).toHaveBeenCalledTimes(1);
       expect(db.createFile).toHaveBeenCalledTimes(1);
     });
@@ -803,8 +830,12 @@ describe('processAgentFileUpload', () => {
           .fn()
           .mockResolvedValue({ text: '   ', bytes: 3, filepath: 'doc://empty' }),
       });
-      assertExtractedTextInspectable.mockImplementationOnce(() => {
-        throw makeUninspectableExtractedTextError();
+      extractInspectableFileText.mockImplementationOnce(async ({ extract }) => {
+        try {
+          await extract();
+        } catch {
+          throw makeUninspectableExtractedTextError();
+        }
       });
       const req = makeReq({
         mimetype: DOCX_MIME,
@@ -899,6 +930,56 @@ describe('processAgentFileUpload', () => {
         expect(db.addAgentResourceFile).not.toHaveBeenCalled();
       },
     );
+
+    test('falls back to document_parser when configured OCR returns blank text, and rejects blank images', async () => {
+      mergeFileConfig.mockReturnValue(
+        makeFileConfig({ ocrSupportedMimeTypes: [PDF_MIME, 'image/png'] }),
+      );
+      const blankOcr = jest
+        .fn()
+        .mockResolvedValue({ text: '   \n', bytes: 4, filepath: 'mistral_ocr' });
+      const parserResult = jest
+        .fn()
+        .mockResolvedValue({ text: 'recovered pdf text', bytes: 18, filepath: 'document_parser' });
+      getStrategyFunctions
+        .mockReturnValueOnce({ handleFileUpload: blankOcr })
+        .mockReturnValueOnce({ handleFileUpload: parserResult })
+        .mockReturnValueOnce({
+          handleFileUpload: jest.fn().mockResolvedValue({
+            filepath: '/uploads/user-123/recovered.pdf',
+            bytes: 128,
+            filename: 'recovered.pdf',
+            embedded: false,
+          }),
+        });
+      const pdfReq = makeReq({
+        mimetype: PDF_MIME,
+        ocrConfig: { strategy: FileSources.mistral_ocr },
+      });
+
+      await processAgentFileUpload({ req: pdfReq, res: mockRes, metadata: makeMetadata() });
+
+      expect(db.createFile).toHaveBeenCalledWith(
+        expect.objectContaining({ text: 'recovered pdf text', llmDeliveryPath: 'text' }),
+        true,
+      );
+
+      db.createFile.mockClear();
+      getStrategyFunctions.mockReturnValueOnce({ handleFileUpload: blankOcr }).mockReturnValueOnce({
+        handleFileUpload: jest
+          .fn()
+          .mockRejectedValue(new Error('Unsupported file type in document parser: image/png')),
+      });
+      const imageReq = makeReq({
+        mimetype: 'image/png',
+        ocrConfig: { strategy: FileSources.mistral_ocr },
+      });
+
+      await expect(
+        processAgentFileUpload({ req: imageReq, res: mockRes, metadata: makeMetadata() }),
+      ).rejects.toThrow('com_error_files_no_readable_text');
+      expect(db.createFile).not.toHaveBeenCalled();
+    });
 
     test('falls back to document_parser when configured OCR fails for a document MIME type', async () => {
       mergeFileConfig.mockReturnValue(makeFileConfig({ ocrSupportedMimeTypes: [PDF_MIME] }));
@@ -1470,6 +1551,7 @@ describe('processAgentFileUpload', () => {
 
       expect(getCodeApiUploadOptions).toHaveBeenCalledTimes(1);
       expect(withCodeApiUploadRecovery).toHaveBeenCalledTimes(1);
+      expect(withCodeApiUploadRecovery.mock.calls[0][0].registry).toBe(uploadRegistry);
       expect(createCodeApiRateLimitBudget).toHaveBeenCalledTimes(1);
       expect(codeEnvUpload).toHaveBeenCalledTimes(2);
       expect(codeEnvUpload.mock.calls[0][0].stream).not.toBe(codeEnvUpload.mock.calls[1][0].stream);
@@ -1479,7 +1561,7 @@ describe('processAgentFileUpload', () => {
       const { uploadVectors } = require('~/server/services/Files/VectorDB/crud');
       setupStoredFileUpload();
       const req = makeReq({
-        mimetype: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        mimetype: 'application/vnd.openxmlformats-officedocument.presentationml.template',
         ocrConfig: null,
       });
       req.body.endpoint = EModelEndpoint.agents;
@@ -2765,8 +2847,15 @@ describe('processFileURL', () => {
 });
 
 describe('processDeleteRequest', () => {
+  const ragUrl = process.env.RAG_API_URL;
+  afterAll(() => {
+    if (ragUrl === undefined) delete process.env.RAG_API_URL;
+    else process.env.RAG_API_URL = ragUrl;
+  });
   beforeEach(() => {
     jest.clearAllMocks();
+    /* Vectors can only be deleted by a server that has a RAG API to ask. */
+    process.env.RAG_API_URL = 'http://rag.invalid';
     db.clearFileEmbeddings.mockResolvedValue(true);
     db.deleteFiles.mockImplementation(async (ids) => ({
       deletedCount: ids.length,
@@ -2999,6 +3088,8 @@ describe('processDeleteRequest', () => {
       filepath: '/uploads/embedded.txt',
       source: FileSources.local,
       embedded: true,
+      embeddingOwnersComplete: true,
+      unrecordedUpload: true,
     };
 
     const result = await processDeleteRequest({ req, files: [file] });
@@ -3007,6 +3098,35 @@ describe('processDeleteRequest', () => {
     expect(vectorDelete).toHaveBeenCalledWith(req, file);
     expect(db.deleteFiles).not.toHaveBeenCalled();
     expect(result).toEqual({ deletedFileIds: [], failedFileIds: ['embedded-file'] });
+  });
+
+  it('keeps the code copy when the RAG URL is only spaces', async () => {
+    process.env.RAG_API_URL = '   ';
+    const removed = new Set();
+    getStrategyFunctions.mockImplementation((source) => ({
+      deleteFile: async () => {
+        removed.add(source);
+        return { deleted: true };
+      },
+    }));
+    const req = {
+      body: {},
+      config: { fileConfig: { retainedFileCleanup: true } },
+      user: { id: 'user-123' },
+    };
+    const file = {
+      file_id: 'both',
+      filepath: '/uploads/both.txt',
+      source: FileSources.local,
+      embedded: true,
+      embeddingOwnersComplete: true,
+      unrecordedUpload: true,
+      metadata: { codeEnvRef: { file_id: 'code-copy' } },
+    };
+
+    const result = await processDeleteRequest({ req, files: [file] });
+    expect([...removed]).toEqual([]);
+    expect(result.blockedFileIds).toEqual(['both']);
   });
 
   it('retains primary storage, metadata and agent references through a partial cleanup retry', async () => {
@@ -3038,6 +3158,8 @@ describe('processDeleteRequest', () => {
       filepath: '/uploads/retry.png',
       source: FileSources.local,
       embedded: true,
+      embeddingOwnersComplete: true,
+      unrecordedUpload: true,
       metadata: { codeEnvRefs: { default: { file_id: 'code-copy' } } },
     };
 
@@ -3098,6 +3220,8 @@ describe('processDeleteRequest', () => {
         file_id: 'retained-agent-file',
         source: FileSources.local,
         embedded: true,
+        embeddingOwnersComplete: true,
+        unrecordedUpload: true,
         metadata: { embeddedEntities: ['agent-a'], codeEnvRef: { file_id: 'code-copy' } },
       };
       const req = {
@@ -3378,7 +3502,7 @@ describe('startExpiredFileSweep', () => {
       appConfig: { paths: { publicPath: '/tmp/public', uploads: '/tmp/uploads' } },
     };
 
-    const interval = startExpiredFileSweep(options);
+    const handle = startExpiredFileSweep(options);
 
     expect(startFileSweeps).toHaveBeenCalledWith(
       options,
@@ -3386,6 +3510,7 @@ describe('startExpiredFileSweep', () => {
         sweepExpiredFiles: expect.any(Function),
         runAsSystem: expect.any(Function),
         isLeader: expect.any(Function),
+        isShuttingDown: expect.any(Function),
         logger: expect.objectContaining({
           error: expect.any(Function),
           info: expect.any(Function),
@@ -3393,7 +3518,7 @@ describe('startExpiredFileSweep', () => {
         }),
       }),
     );
-    expect(interval).toBe('sweep-interval');
+    expect(handle).toEqual({ stop: expect.any(Function) });
   });
 });
 
@@ -3519,7 +3644,7 @@ describe('permanent unified uploads and unknown tool sets', () => {
      * cleaned up, since the read happens later than the test body. */
     jest
       .requireActual('fs')
-      .writeFileSync(require('path').join(require('os').tmpdir(), 'upload.bin'), 'zip');
+      .writeFileSync(require('path').join(require('os').tmpdir(), 'librechat-upload.bin'), 'zip');
 
     await processAgentFileUpload({
       req: zipReq(),
@@ -3864,14 +3989,14 @@ describe('fallback text for uploads left to tools', () => {
 
   test('stores the text a turn without a reading tool can fall back to', async () => {
     const { createFile } = require('~/models');
-    const { resolveUploadFallbackText } = require('@librechat/api');
+    const { resolveUploadFallback } = require('@librechat/api');
     setupStoredFileUpload();
-    resolveUploadFallbackText.mockResolvedValueOnce('region,total');
+    resolveUploadFallback.mockResolvedValueOnce({ text: 'region,total' });
 
     const { req, upload } = uploadCsv();
     await upload;
 
-    expect(resolveUploadFallbackText).toHaveBeenCalledWith(
+    expect(resolveUploadFallback).toHaveBeenCalledWith(
       expect.objectContaining({
         req,
         file: req.file,
@@ -3889,7 +4014,7 @@ describe('fallback text for uploads left to tools', () => {
   });
 
   test('marks a legacy chooser upload as chosen, so no fallback text is extracted for it', async () => {
-    const { resolveUploadFallbackText } = require('@librechat/api');
+    const { resolveUploadFallback } = require('@librechat/api');
     mergeFileConfig.mockReturnValue({
       ...makeFileConfig(),
       endpoints: {
@@ -3905,27 +4030,50 @@ describe('fallback text for uploads left to tools', () => {
     const { upload } = uploadCsv();
     await upload;
 
-    expect(resolveUploadFallbackText).toHaveBeenCalledWith(
+    expect(resolveUploadFallback).toHaveBeenCalledWith(
       expect.objectContaining({ destinationChosen: true, isMessageAttachment: true }),
     );
   });
 
   test('stores fallback text for an attachment filed under a tool a later turn may not run', async () => {
     const { createFile } = require('~/models');
-    const { resolveUploadFallbackText } = require('@librechat/api');
+    const { resolveUploadFallback } = require('@librechat/api');
     setupStoredFileUpload();
-    resolveUploadFallbackText.mockResolvedValueOnce('region,total');
+    resolveUploadFallback.mockResolvedValueOnce({ text: 'region,total' });
 
     const { upload } = uploadCsv({ agentTools: [EToolResources.execute_code] });
     await upload;
 
-    expect(resolveUploadFallbackText).toHaveBeenCalledWith(
+    expect(resolveUploadFallback).toHaveBeenCalledWith(
       expect.objectContaining({ destinationChosen: false, isMessageAttachment: true }),
     );
     expect(createFile).toHaveBeenCalledWith(
       expect.objectContaining({ llmDeliveryPath: 'none', text: 'region,total' }),
       true,
     );
+  });
+
+  test('returns warning in the upload response when fallback extraction warns, and omits it on success', async () => {
+    const { resolveUploadFallback } = require('@librechat/api');
+    setupStoredFileUpload();
+    resolveUploadFallback.mockResolvedValueOnce({ warning: 'com_ui_files_extraction_empty' });
+
+    await uploadCsv().upload;
+
+    expect(mockRes.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        warning: 'com_ui_files_extraction_empty',
+      }),
+    );
+
+    mockRes.json.mockClear();
+    setupStoredFileUpload();
+    resolveUploadFallback.mockResolvedValueOnce({ text: 'region,total' });
+
+    await uploadCsv().upload;
+
+    const successPayload = mockRes.json.mock.calls[0][0];
+    expect(successPayload.warning).toBeUndefined();
   });
 });
 
@@ -3942,7 +4090,7 @@ describe('stored upload cleanup across storage-before-record paths', () => {
     mockRes.status.mockReturnThis();
     mockRes.json.mockReturnValue({});
     mergeFileConfig.mockReturnValue(makeFileConfig());
-    inspectContent.mockReturnValue(null);
+    inspectLargeContent.mockReturnValue(null);
     checkCapability.mockResolvedValue(true);
     uploadVectors.mockResolvedValue({ embedded: true, filename: 'embedded.bin' });
     deleteFile = jest.fn().mockResolvedValue(undefined);
@@ -4127,5 +4275,136 @@ describe('stored upload cleanup across storage-before-record paths', () => {
       embedded: true,
       metadata: { embeddedEntities: ['agent-abc'] },
     });
+  });
+});
+
+describe('spreadsheet uploads with Code Interpreter', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    checkCapability.mockResolvedValue(true);
+    db.createFile.mockImplementation(async (info) => info);
+    db.addAgentResourceFile.mockResolvedValue({});
+  });
+
+  const setupStorage = (docParserText = 'col1,col2\n1,2') => {
+    const handleFileUpload = jest.fn().mockResolvedValue({
+      bytes: 2048,
+      filename: 'sales.xlsx',
+      filepath: '/uploads/user-123/sheet__sales.xlsx',
+      embedded: false,
+    });
+    const documentParserUpload = jest.fn().mockResolvedValue({ text: docParserText });
+    const codeUpload = jest.fn();
+    getStrategyFunctions.mockImplementation((source) => {
+      if (source === FileSources.execute_code) {
+        return { handleFileUpload: codeUpload };
+      }
+      if (source === FileSources.document_parser) {
+        return { handleFileUpload: documentParserUpload };
+      }
+      return { handleFileUpload };
+    });
+    return { handleFileUpload, documentParserUpload, codeUpload };
+  };
+
+  it('skips text extraction and defers code-env upload when Code Interpreter is enabled on the agent', async () => {
+    const { documentParserUpload, codeUpload } = setupStorage();
+    const req = makeReq({ mimetype: XLSX_MIME, originalname: 'sales.xlsx', ocrConfig: null });
+
+    await processAgentFileUpload({
+      req,
+      res: mockRes,
+      metadata: {
+        agent_id: 'agent-abc',
+        file_id: 'sheet-ci-on',
+        message_file: 'true',
+        agentTools: [EToolResources.file_search, EToolResources.execute_code],
+      },
+    });
+
+    expect(documentParserUpload).not.toHaveBeenCalled();
+    expect(codeUpload).not.toHaveBeenCalled();
+    expect(db.createFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        file_id: 'sheet-ci-on',
+        llmDeliveryPath: 'none',
+        metadata: expect.objectContaining({ destinationChosen: false }),
+      }),
+      true,
+    );
+  });
+
+  it('files a permanent spreadsheet upload under execute_code ahead of file_search', async () => {
+    const { documentParserUpload } = setupStorage();
+    const req = makeReq({ mimetype: XLSX_MIME, originalname: 'sales.xlsx', ocrConfig: null });
+
+    await processAgentFileUpload({
+      req,
+      res: mockRes,
+      metadata: {
+        agent_id: 'agent-abc',
+        file_id: 'sheet-perm',
+        agentTools: [EToolResources.file_search, EToolResources.execute_code],
+      },
+    });
+
+    expect(documentParserUpload).not.toHaveBeenCalled();
+    expect(db.addAgentResourceFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        file_id: 'sheet-perm',
+        tool_resource: EToolResources.execute_code,
+      }),
+    );
+  });
+
+  it('skips text extraction for ephemeral spreadsheet uploads when execute_code is enabled', async () => {
+    const { documentParserUpload } = setupStorage();
+    const req = makeReq({ mimetype: XLSX_MIME, originalname: 'sales.xlsx', ocrConfig: null });
+    req.body.endpoint = EModelEndpoint.openAI;
+
+    await processAgentFileUpload({
+      req,
+      res: mockRes,
+      metadata: {
+        file_id: 'sheet-ephemeral-on',
+        message_file: 'true',
+        execute_code: 'true',
+      },
+    });
+
+    expect(documentParserUpload).not.toHaveBeenCalled();
+    expect(db.createFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        file_id: 'sheet-ephemeral-on',
+        llmDeliveryPath: 'none',
+      }),
+      true,
+    );
+  });
+
+  it('keeps text extraction when Code Interpreter is off', async () => {
+    const { documentParserUpload } = setupStorage('col1,col2\n1,2');
+    const req = makeReq({ mimetype: XLSX_MIME, originalname: 'sales.xlsx', ocrConfig: null });
+
+    await processAgentFileUpload({
+      req,
+      res: mockRes,
+      metadata: {
+        agent_id: 'agent-abc',
+        file_id: 'sheet-ci-off',
+        message_file: 'true',
+        agentTools: [],
+      },
+    });
+
+    expect(documentParserUpload).toHaveBeenCalled();
+    expect(db.createFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        file_id: 'sheet-ci-off',
+        llmDeliveryPath: 'text',
+        text: 'col1,col2\n1,2',
+      }),
+      true,
+    );
   });
 });

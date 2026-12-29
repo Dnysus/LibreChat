@@ -25,7 +25,15 @@ Still link related issues in the PR (for example, `Related to #N`) so the work r
 traceable. `Fixes #N` does not close an issue on a `dev` or `canary` merge — GitHub honors closing
 keywords only on the default branch. Close resolved issues by hand after merging. Worktrees share
 one stash stack, so never use a bare `git stash pop`. Prefer a WIP commit; if a stash is necessary,
-apply the specific tagged entry. The `target: main` label and release-bound upstream branches are
+apply the specific tagged entry.
+
+In a worktree, install packages from the shared store instead of running `npm ci`, which copies
+several gigabytes each time: `npx -y "bun@$(cat .bun-version)" run b:shared`. Before
+`git worktree remove`, delete the worktree's `node_modules` as described in
+`.claude/skills/worktree-installs/SKILL.md`; read that file too before you add or update a package.
+CI, Docker images and releases keep `npm ci`.
+
+The `target: main` label and release-bound upstream branches are
 exempt from the main-to-dev retarget workflow; do not use either to backport ordinary work.
 
 Keep each PR focused on one independently reviewable change. When implementation, review, or
@@ -45,7 +53,7 @@ formats and examples live in `.github/pull_request_template.md`.
 
 Read the inline review threads themselves — a summary comment or notification list omits findings.
 Audit each one against the current code, fix what is valid, and reject what is obsolete in a reply
-that says why. After each round: focused tests, `npx tsc --noEmit` in every workspace you changed,
+that says why. After each round: focused tests, `npm run typecheck` (or `npx tsc --noEmit` in every workspace you changed),
 push, then request the next review naming the pull request's exact remote head — a clean review of
 an earlier head says nothing about what you just pushed, and CI runs on its own clock. Reply on
 each resolved thread with the resolving commit and evidence. After two actionable rounds, stop
@@ -56,6 +64,14 @@ and what phrase triggers it will change; that the review must cover the exact pu
 When a job has to run again (a runner failure, or a known flake this change does not touch), re-run
 only the failed jobs: `gh run rerun <run-id> --failed`, or "Re-run failed jobs" in the Actions UI.
 Re-running the whole run repeats every job, about fifty in the Playwright workflow.
+
+Open every pull request as a draft (`gh pr create --draft --base dev`) and do the review rounds on the
+draft. Drafts skip the Playwright browser tests, which take most of a pull request's machine time; all
+other checks run. Mark it ready (`gh pr ready <number>`) once the review is done and the head is final:
+that runs the full browser suite. Merge only when the suite is green on that exact head; a skipped `e2e`
+check is not a pass. Each push to a ready pull request runs the suite again, so go back to a draft
+(`gh pr ready <number> --undo`) before another review round. To run the suite on a draft, for example
+after a large UI change, use `gh workflow run playwright-mock.yml --ref <branch> -f coverage=pr`.
 
 A clean review is one completion signal, not the definition of done. Ship the observable experience
 — loading, empty, success, failure, cancellation, retry, restored session — with strings localized,
@@ -72,7 +88,7 @@ the CI lane adds 250 ms per Mongo query and checks the visible conversation's LC
 See [budgets, reproduction and failure diagnosis](e2e/lighthouse/README.md).
 
 A green build is not a typecheck: `packages/api`, `packages/client`, `packages/chat` and `packages/data-schemas` build
-with `tsdown`, which emits without checking types. Run `npx tsc --noEmit` in the workspace you
+with `tsdown`, which emits without checking types. Run `npm run typecheck` (the same `bun check` gate CI runs) first, or `npx tsc --noEmit` in the workspace you
 changed. `packages/client` excludes `*.spec.ts(x)` and `*.test.ts(x)` from typechecking entirely.
 `npm run sort-imports` with no arguments rewrites every source root — pass the paths you touched.
 Run `npm run static-checks -- --against origin/dev` to reproduce the PR's static checks; use

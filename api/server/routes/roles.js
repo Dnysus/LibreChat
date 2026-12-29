@@ -13,8 +13,13 @@ const {
   remoteAgentsPermissionsSchema,
   agentEventsPermissionsSchema,
   skillPermissionsSchema,
+  artifactPermissionsSchema,
 } = require('librechat-data-provider');
-const { isAuditFailClosed, createRolePermissionsUpdateHandler } = require('@librechat/api');
+const {
+  toRoleResponse,
+  isAuditFailClosed,
+  createRolePermissionsUpdateHandler,
+} = require('@librechat/api');
 const { hasCapability, requireCapability } = require('~/server/middleware/roles/capabilities');
 const { setRolePermissions, getRoleByName, recordAuditEntry } = require('~/models');
 const { requireJwtAuth } = require('~/server/middleware');
@@ -67,6 +72,11 @@ const permissionConfigs = {
     schema: skillPermissionsSchema,
     permissionType: PermissionTypes.SKILLS,
     errorMessage: 'Invalid skill permissions.',
+  },
+  artifacts: {
+    schema: artifactPermissionsSchema,
+    permissionType: PermissionTypes.ARTIFACTS,
+    errorMessage: 'Invalid artifact permissions.',
   },
   'agent-events': {
     schema: agentEventsPermissionsSchema,
@@ -123,12 +133,12 @@ router.get('/:roleName', async (req, res) => {
       }
     }
 
-    const role = await getRoleByName(roleName, '-_id -__v');
+    const role = await getRoleByName(roleName);
     if (!role) {
       return res.status(404).send({ message: 'Role not found' });
     }
 
-    res.status(200).send(role);
+    res.status(200).send(toRoleResponse(role));
   } catch (error) {
     logger.error('[GET /roles/:roleName] Error:', error);
     return res.status(500).send({ message: 'Failed to retrieve role' });
@@ -182,6 +192,12 @@ router.put('/:roleName/remote-agents', manageRoles, createPermissionUpdateHandle
  * Update skill permissions for a specific role
  */
 router.put('/:roleName/skills', manageRoles, createPermissionUpdateHandler('skills'));
+
+/**
+ * PUT /api/roles/:roleName/artifacts
+ * Update artifact library permissions for a specific role
+ */
+router.put('/:roleName/artifacts', manageRoles, createPermissionUpdateHandler('artifacts'));
 
 /**
  * PUT /api/roles/:roleName/agent-events

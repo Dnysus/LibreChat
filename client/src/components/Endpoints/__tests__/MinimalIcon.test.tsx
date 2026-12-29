@@ -22,7 +22,7 @@ describe('MinimalIcon', () => {
     render(<MinimalIcon endpoint={EModelEndpoint.agents} isCreatedByUser={false} />);
 
     expect(screen.queryByRole('img', { hidden: true })).not.toBeInTheDocument();
-    expect(screen.getByTestId('convo-icon')).toHaveAttribute('title', 'My Agents');
+    expect(screen.getByTestId('convo-icon')).toHaveAttribute('title', 'My agents');
   });
 
   it('renders a configured image iconURL instead of provider art', () => {
@@ -88,8 +88,10 @@ describe('MinimalIcon', () => {
 
     const img = screen.getByRole('img', { hidden: true });
     expect(img).toHaveClass('object-contain', 'shrink-0');
+    expect(screen.getByTestId('convo-icon')).toHaveAttribute('title', 'My OpenRouter');
 
     fireEvent.error(img);
     expect(screen.getByRole('img', { name: 'OpenRouter', hidden: true })).toBeInTheDocument();
+    expect(screen.getByTestId('convo-icon')).toHaveAttribute('title', 'OpenRouter');
   });
 });

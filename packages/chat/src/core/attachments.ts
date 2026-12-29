@@ -1,4 +1,4 @@
-import { Tools } from 'librechat-data-provider';
+import { A2A_DROPPED_FILE_TYPE, Tools } from 'librechat-data-provider';
 import type { TAttachment, TFile, WorkspaceChange } from 'librechat-data-provider';
 import { BACKGROUND_STATUS_ATTACHMENT_TYPE } from './parts/handle';
 
@@ -14,6 +14,16 @@ function ownerOf(attachment: TAttachment): {
 } {
   const owned = attachment as { toolCallId?: string; agentId?: string };
   return { toolCallId: owned.toolCallId, agentId: owned.agentId };
+}
+
+function droppedFileQualifier(attachment: TAttachment): string | undefined {
+  const { type } = attachment as { type?: string };
+  if (type !== A2A_DROPPED_FILE_TYPE) {
+    return undefined;
+  }
+  const filename = attachment.filename ?? '';
+  const reason = attachment.droppedReason ?? '';
+  return `${filename}:${reason}`;
 }
 
 /**
@@ -40,7 +50,9 @@ export function attachmentIdentity(attachment: TAttachment): string | undefined 
     return agentId ? `${fileKey}::${toolCallId}::${agentId}` : `${fileKey}::${toolCallId}`;
   }
   if (type != null && toolCallId != null) {
-    return agentId ? `${type}:${toolCallId}::${agentId}` : `${type}:${toolCallId}`;
+    const qualifier = droppedFileQualifier(attachment);
+    const base = qualifier != null ? `${type}:${toolCallId}:${qualifier}` : `${type}:${toolCallId}`;
+    return agentId ? `${base}::${agentId}` : base;
   }
   return undefined;
 }
@@ -59,7 +71,11 @@ function nonFileBucketKey(attachment: TAttachment): string | undefined {
   }
   const { type } = attachment as { type?: string };
   const toolCallId = toolCallIdOf(attachment);
-  return type != null && toolCallId != null ? `${type}:${toolCallId}` : undefined;
+  if (type == null || toolCallId == null) {
+    return undefined;
+  }
+  const qualifier = droppedFileQualifier(attachment);
+  return qualifier != null ? `${type}:${toolCallId}:${qualifier}` : `${type}:${toolCallId}`;
 }
 
 /** Missing ownership is a compatibility wildcard for historical rows; two
@@ -181,12 +197,53 @@ export function mergeAttachments(
   return liveOnly.length > 0 ? [...merged, ...liveOnly] : merged;
 }
 
+/** Identity of a re-emitted web-search snapshot: its tool call, turn, agent,
+ *  and host step. Scoped to `web_search` because that is the flow whose server
+ *  helper rebuilds and rewrites the whole payload on each highlight. The
+ *  provider reuses ids such as `call_0` across turns and the host can reuse a
+ *  turn number within one message, so the SDK step is part of the identity. */
+function searchSnapshotKeyOf(attachment: TAttachment): string | undefined {
+  if (attachment.type !== Tools.web_search) {
+    return undefined;
+  }
+  const { toolCallId, stepId = '' } = attachment;
+  if (!toolCallId) {
+    return undefined;
+  }
+  const turn = attachment[Tools.web_search]?.turn ?? 0;
+  return `${agentIdOf(attachment) ?? ''}:${toolCallId}:${turn}:${stepId}`;
+}
+
+/**
+ * The live attachments with a search's newer snapshot in place of its last one, or `undefined` when
+ * `incoming` is no search held already. The server sends a search again in full after every
+ * highlight update, with the same call and turn and no file id, so appended each copy would draw
+ * its images, products and places once more, and dropped the later sources would never show.
+ */
+export function replaceSearchSnapshot(
+  held: TAttachment[],
+  incoming: TAttachment,
+): TAttachment[] | undefined {
+  const key = searchSnapshotKeyOf(incoming);
+  if (key == null) {
+    return undefined;
+  }
+  const index = held.findIndex((attachment) => searchSnapshotKeyOf(attachment) === key);
+  if (index === -1) {
+    return undefined;
+  }
+  const next = [...held];
+  next[index] = incoming;
+  return next;
+}
+
 function isNonFileAttachmentType(type: string | undefined): boolean {
   if (type == null) {
     return false;
   }
   return (
     type === BACKGROUND_STATUS_ATTACHMENT_TYPE ||
+    type === A2A_DROPPED_FILE_TYPE ||
     type === Tools.web_search ||
     type === Tools.ui_resources ||
     type === Tools.file_search ||

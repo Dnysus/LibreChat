@@ -18,7 +18,9 @@ import type {
   TConversationListConfig,
   TToolCallPreviewsConfig,
   SkillSyncConfig,
+  TExhibitsConfig,
   FiltersConfig,
+  EXHIBITS_CONFIG_KEY,
 } from 'librechat-data-provider';
 
 export type JsonSchemaType = {
@@ -51,6 +53,8 @@ export interface FunctionTool {
  * Based on the configuration defined in api/server/services/Config/getAppConfig.js
  */
 export interface AppConfig {
+  /** Changes whenever the settings this config was built from do; equal settings share one. */
+  revision?: string;
   /** The main custom configuration */
   config: Partial<TCustomConfig>;
   /** OCR configuration */
@@ -69,6 +73,8 @@ export interface AppConfig {
   /** Web search configuration */
   webSearch?: TCustomConfig['webSearch'];
   githubCompare?: TCustomConfig['githubCompare'];
+  /** How a selected image area reaches the image tool; unset means `auto` */
+  imageEdit?: TCustomConfig['imageEdit'];
   /** Outbound call budgets; unset keys fall back to the server defaults */
   timeouts?: TCustomConfig['timeouts'];
   /** Violation log retention; unset keeps the server default */
@@ -83,12 +89,16 @@ export interface AppConfig {
     batchSize?: number;
     recheckIntervalMs?: number;
   };
+  /** Standalone artifact library */
+  [EXHIBITS_CONFIG_KEY]?: TExhibitsConfig;
   /** Source-scoped content filter configuration */
   filters?: FiltersConfig;
   /** Message filter configuration (PII and future filter types) */
   messageFilter?: TCustomConfig['messageFilter'];
   /** Langfuse tracing configuration */
   langfuse?: TCustomConfig['langfuse'];
+  /** Unified provider integrations configuration */
+  integrations?: TCustomConfig['integrations'];
   /** Skill sync configuration */
   skillSync?: SkillSyncConfig;
   /** File storage strategy ('local', 's3', 'firebase', 'azure_blob', 'cloudfront') */
@@ -112,6 +122,8 @@ export interface AppConfig {
   twoFactor?: TCustomConfig['twoFactor'];
   registration?: TCustomConfig['registration'];
   nameChange?: TCustomConfig['nameChange'];
+  /** Stored sign-ins for runs that act for an absent user */
+  backgroundSignIn?: TCustomConfig['backgroundSignIn'];
   /** Changing the registered email address */
   emailChange?: TCustomConfig['emailChange'];
   /** Passkey enrollment configuration */

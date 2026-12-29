@@ -7,11 +7,13 @@ import type {
   UseMutationResult,
   QueryObserverResult,
 } from '@tanstack/react-query';
+import type { z } from 'zod';
 import type { MCPReinitializeResponse } from '../types/mcpServers';
 import { Constants, initialModelsConfig } from '../config';
 import * as permissions from '../accessPermissions';
 import { ResourceType } from '../accessPermissions';
 import * as dataService from '../data-service';
+import { ContentTypes } from '../types/runs';
 import * as m from '../types/mutations';
 import * as q from '../types/queries';
 import { QueryKeys } from '../keys';
@@ -78,7 +80,7 @@ export const useGetConversationByIdQuery = (
 
 export const useUpdateMessageMutation = (
   id: string,
-): UseMutationResult<unknown, unknown, t.TUpdateMessageRequest, unknown> => {
+): UseMutationResult<t.TUpdatedMessage, unknown, t.TUpdateMessageRequest, unknown> => {
   const queryClient = useQueryClient();
   return useMutation((payload: t.TUpdateMessageRequest) => dataService.updateMessage(payload), {
     onSuccess: () => {
@@ -89,7 +91,7 @@ export const useUpdateMessageMutation = (
 
 export const useUpdateMessageContentMutation = (
   conversationId: string,
-): UseMutationResult<unknown, unknown, t.TUpdateMessageContent, unknown> => {
+): UseMutationResult<t.TUpdatedMessage, unknown, t.TUpdateMessageContent, unknown> => {
   const queryClient = useQueryClient();
   return useMutation(
     (payload: t.TUpdateMessageContent) => dataService.updateMessageContent(payload),
@@ -122,9 +124,13 @@ export const useUpdateUserKeysMutation = (): UseMutationResult<
   });
 };
 
-export const useClearConversationsMutation = (): UseMutationResult<unknown> => {
+export const useClearConversationsMutation = (): UseMutationResult<
+  t.TDeleteConversationResponse,
+  unknown,
+  t.TClearConversationsRequest
+> => {
   const queryClient = useQueryClient();
-  return useMutation(() => dataService.clearAllConversations(), {
+  return useMutation((payload) => dataService.clearAllConversations(payload), {
     onSuccess: () => {
       queryClient.invalidateQueries([QueryKeys.allConversations]);
       queryClient.invalidateQueries([QueryKeys.pinnedConversations]);
@@ -375,9 +381,60 @@ export const useUpdateFeedbackMutation = (
     (payload: t.TUpdateFeedbackRequest) =>
       dataService.updateFeedback(conversationId, messageId, payload),
     {
-      onSuccess: () => {
-        queryClient.invalidateQueries([QueryKeys.messages, messageId]);
+      onSuccess: ({ conversationId, messageId, feedback }) => {
+        queryClient.setQueryData<z.input<typeof s.tMessageSchema>[]>(
+          [QueryKeys.messages, conversationId],
+          (messages) => {
+            if (!messages) {
+              return undefined;
+            }
+            const index = messages.findIndex((message) => message.messageId === messageId);
+            if (index < 0) {
+              return undefined;
+            }
+            const updated = messages.slice();
+            updated[index] = { ...messages[index], feedback: feedback ?? undefined };
+            return updated;
+          },
+        );
       },
+    },
+  );
+};
+
+/** Shows an accepted tool call as fine at once, and takes that back when it cannot be saved. */
+export const useAcceptRatingMutation = (
+  conversationId: string,
+  messageId: string,
+): UseMutationResult<void, Error, t.TAcceptRatingRequest> => {
+  const queryClient = useQueryClient();
+  const accept = ({ toolCallId, stepId }: t.TAcceptRatingRequest, accepted: boolean): void => {
+    queryClient.setQueryData<s.TMessage[]>([QueryKeys.messages, conversationId], (messages) =>
+      messages?.map((message) => {
+        if (message.messageId !== messageId || !message.content) {
+          return message;
+        }
+        const content = message.content.map((part) => {
+          if (part?.type !== ContentTypes.TOOL_CALL) {
+            return part;
+          }
+          const call = part.tool_call;
+          const step = 'stepId' in call ? call.stepId : undefined;
+          const same = call.id === toolCallId && step === stepId;
+          return same && call.rating
+            ? { ...part, tool_call: { ...call, rating: { ...call.rating, accepted } } }
+            : part;
+        });
+        return { ...message, content };
+      }),
+    );
+  };
+  return useMutation(
+    (payload: t.TAcceptRatingRequest) =>
+      dataService.acceptRating(conversationId, messageId, payload),
+    {
+      onMutate: (payload) => accept(payload, true),
+      onError: (_error, payload) => accept(payload, false),
     },
   );
 };

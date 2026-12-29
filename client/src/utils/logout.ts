@@ -25,8 +25,11 @@ export const markLogoutPending = (): void => {
   }
 };
 
-export const clearLogoutPending = (): void => {
+export const clearLogoutPending = (hint?: string): void => {
   try {
+    if (hint !== undefined && localStorage.getItem(LOGOUT_PENDING_KEY) !== hint) {
+      return;
+    }
     localStorage.removeItem(LOGOUT_PENDING_KEY);
   } catch {
     /* Storage is unavailable. */
@@ -53,7 +56,58 @@ export const isLogoutPending = (): boolean => {
   }
 };
 
+/** Names the lock a tab holds while its logout retry is in flight, and the channel that ends one. */
+const LOGOUT_RETRY = 'logoutRetry';
+
+/** The browser's locks, which a page without a secure context does not have. */
+const getLocks = (): LockManager | undefined =>
+  typeof navigator === 'undefined' ? undefined : navigator.locks;
+
+const openRetryChannel = (): BroadcastChannel | undefined => {
+  try {
+    return typeof BroadcastChannel === 'undefined' ? undefined : new BroadcastChannel(LOGOUT_RETRY);
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Makes a retry in this tab visible to the others: they can wait for the lock, which any number of
+ * retries share, and one that waited long enough can abort it. The retry itself never waits.
+ */
+const shareRetry = (done: Promise<void>, controller: AbortController): void => {
+  void getLocks()
+    ?.request(LOGOUT_RETRY, { mode: 'shared' }, () => done)
+    .catch(() => undefined);
+  const channel = openRetryChannel();
+  channel?.addEventListener('message', () => controller.abort());
+  void done.then(() => channel?.close());
+};
+
+/** Aborts the retries of the other tabs. A channel never delivers a message to itself. */
+const abortOtherRetries = (): void => {
+  const channel = openRetryChannel();
+  channel?.postMessage('abort');
+  channel?.close();
+};
+
 let retry: { done: Promise<void>; controller: AbortController } | undefined;
+
+/** Sign-ins wait for the original logout just as they wait for a retry. */
+export function trackLogout(controller: AbortController, response: Promise<unknown>): void {
+  const done = response.then(
+    () => undefined,
+    () => undefined,
+  );
+  const entry = { done, controller };
+  retry = entry;
+  shareRetry(done, controller);
+  void done.then(() => {
+    if (retry === entry) {
+      retry = undefined;
+    }
+  });
+}
 
 /**
  * Sends the logout again and settles the mark from the answer. The retry carries no bearer, so a
@@ -65,6 +119,7 @@ let retry: { done: Promise<void>; controller: AbortController } | undefined;
  */
 export const retryLogout = (request: (signal: AbortSignal) => Promise<unknown>): void => {
   const controller = new AbortController();
+  const hint = currentHint();
   /** A failure while settling keeps the mark; `done` must still resolve, or every later sign-in
    * would wait the full time and the failure would surface as an unhandled rejection. */
   const settle = (answer: () => void): void => {
@@ -78,7 +133,7 @@ export const retryLogout = (request: (signal: AbortSignal) => Promise<unknown>):
     () =>
       settle(() => {
         if (!controller.signal.aborted) {
-          clearLogoutPending();
+          clearLogoutPending(hint);
         }
       }),
     (error?: { response?: { status?: number } }) =>
@@ -87,38 +142,50 @@ export const retryLogout = (request: (signal: AbortSignal) => Promise<unknown>):
           return;
         }
         if (currentHint() === '') {
-          clearLogoutPending();
+          clearLogoutPending(hint);
         }
       }),
   );
-  const entry = { done, controller };
-  retry = entry;
-  void done.then(() => {
-    if (retry === entry) {
-      retry = undefined;
-    }
-  });
+  trackLogout(controller, done);
 };
 
 /**
  * The logout retry clears the session cookies when its response arrives. A sign-in that finished
  * first would lose its new cookies to that response, so a sign-in waits for the retry, up to
- * `timeoutMs`, and then aborts it so that a late response is discarded. Returns `undefined` when
- * no retry is in flight, so the caller can continue at once.
+ * `timeoutMs`, and then aborts it so that a late response is discarded. The cookies belong to the
+ * browser, so the same holds for a retry in another tab, which is why the wait also takes the lock
+ * every retry holds: after an abort in another tab it lasts until that tab let go of the lock, or
+ * `timeoutMs` more. Without locks only this tab's retry is known, and the result is `undefined`
+ * when there is none, so the caller can continue at once.
  */
 export const waitForLogoutRetry = (
   timeoutMs: number = getClientLimit('logoutRetryMs'),
 ): Promise<void> | undefined => {
   const entry = retry;
-  if (!entry) {
+  const locks = getLocks();
+  if (!entry && !locks) {
     return undefined;
   }
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      entry.controller.abort();
-      resolve();
+    const queued = new AbortController();
+    let timer = setTimeout(() => {
+      entry?.controller.abort();
+      if (!locks) {
+        resolve();
+        return;
+      }
+      /** Another tab acts on the message in its own time, and its answer can still arrive until
+       * then. Its lock is free once it did; a tab that never reacts holds it this long at most. */
+      abortOtherRetries();
+      timer = setTimeout(() => {
+        queued.abort();
+        resolve();
+      }, timeoutMs);
     }, timeoutMs);
-    void entry.done.then(() => {
+    const others = locks
+      ?.request(LOGOUT_RETRY, { signal: queued.signal }, () => undefined)
+      .catch(() => undefined);
+    void Promise.all([entry?.done, others]).then(() => {
       clearTimeout(timer);
       resolve();
     });

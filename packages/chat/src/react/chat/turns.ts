@@ -9,6 +9,7 @@ import {
   resolveSender,
   resolveTurnCode,
   createRegenerate,
+  shownTurnMessages,
   isSubmittableMessage,
   isInlineablePastedText,
   markComposerFilesTaken,
@@ -17,6 +18,7 @@ import {
 import {
   getReasoningStateKey,
   pendingQuotesByConvoId,
+  pendingRepliesByConvoId,
   pendingManualSkillsByConvoId,
   pendingReasoningOverrideFamily,
 } from '../composer';
@@ -24,14 +26,18 @@ import {
   submissionStartFamily,
   showStopButtonByIndex,
   launchedConversationFamily,
+  sentMessageFamily,
 } from '../generation';
 import { exceedsInlinePasteLimit } from '../../core/turns/size';
 import { revealedQueuedTurnFamily } from '../steer/atoms';
 import { siblingIdxFamily, siblingKey } from '../thread';
+import { mergeReplies } from '../../core/turns/replies';
 import { resolveSubmittedReasoning } from './reasoning';
 import { activeUsageResponseIdFamily } from '../usage';
 import { isSubmittingFamily } from '../submission';
+import { adoptFirstQueue } from '../steer/queue';
 import { isHistoryRevalidating } from './guards';
+import { heldSendFamily } from '../held';
 
 /**
  * Submits and regenerates turns for one pane: refuses a send the chat cannot take yet, drains
@@ -106,9 +112,22 @@ export function useTurns(
       overrideRecoverySteerId,
       overrideExpectedPredecessorCreatedAt,
       overrideQueuedMessageOrigin,
+      overrideImageEdit,
+      sendUnchecked,
+      editOf,
     } = {},
   ) => {
-    text = text.trim();
+    /** A compaction sends no text: it replays the branch, like a regenerate, with the response
+     *  placeholder parented onto the leaf. */
+    const regenerateShaped = isRegenerate || compact;
+    const replaysTurn = regenerateShaped || isContinued || isEdited;
+    const takeQuotes = !replaysTurn && overrideQuotes == null;
+    const repliesAtom = pendingRepliesByConvoId(
+      conversationId ?? immutableConversation?.conversationId ?? Constants.NEW_CONVO,
+    );
+    /** Only a send from the composer spends them: an edited or repeated one names its own files. */
+    const replies = takeQuotes && overrideFiles == null ? store.get(repliesAtom) : [];
+    text = mergeReplies(text.trim(), replies);
     /**
      * Attached files make an otherwise empty draft submittable, e.g. replying to an agent that
      * asked for a document upload. When a caller supplies `overrideFiles`, that array is
@@ -116,9 +135,6 @@ export function useTurns(
      * because the user has staged a file for a different, unsent composer message.
      */
     const availableFileCount = overrideFiles == null ? (files?.size ?? 0) : overrideFiles.length;
-    /** A compaction sends no text: it replays the branch, like a regenerate, with the response
-     *  placeholder parented onto the leaf. */
-    const regenerateShaped = isRegenerate || compact;
     if (
       askInFlightRef.current ||
       !!isSubmitting ||
@@ -201,11 +217,9 @@ export function useTurns(
     const convoKey = conversationId ?? Constants.NEW_CONVO;
     const endpointsConfig = services.getEndpointsConfig();
     // Read the staged context now; only consume it once the whole send is accepted.
-    const replaysTurn = regenerateShaped || isContinued || isEdited;
     const skillsAtom = pendingManualSkillsByConvoId(convoKey);
     const quotesAtom = pendingQuotesByConvoId(convoKey);
     const takeSkills = !replaysTurn && overrideManualSkills == null;
-    const takeQuotes = !replaysTurn && overrideQuotes == null;
     const manualSkills = overrideManualSkills ?? (takeSkills ? store.get(skillsAtom) : []);
     const quotes = overrideQuotes ?? (takeQuotes ? store.get(quotesAtom) : []);
     const reasoningAtom = pendingReasoningOverrideFamily(
@@ -248,6 +262,9 @@ export function useTurns(
         overrideRecoverySteerId,
         overrideExpectedPredecessorCreatedAt,
         overrideQueuedMessageOrigin,
+        overrideImageEdit,
+        sendUnchecked,
+        editOf,
       },
       conversationId,
       conversation,
@@ -269,7 +286,7 @@ export function useTurns(
       reasoningOverride,
       code: codeDecision.code,
     });
-    const { submission, currentMsg, initialResponse, submissionMessages, fileEffects } = turn;
+    const { submission, currentMsg, initialResponse, fileEffects } = turn;
     if (fileEffects?.canceledUploadIds?.length && exceedsInlinePasteLimit(submission)) {
       services.notifyPasteTooLarge?.();
       return false;
@@ -280,6 +297,9 @@ export function useTurns(
     }
     if (takeQuotes && quotes.length > 0) {
       store.set(quotesAtom, []);
+    }
+    if (replies.length > 0) {
+      store.set(repliesAtom, []);
     }
     if (stagedReasoning != null && !keepReasoning) {
       store.set(reasoningAtom, undefined);
@@ -320,13 +340,12 @@ export function useTurns(
       initialResponse.messageId,
     );
 
-    if (turn.regenerateShaped) {
-      setMessages([...submissionMessages, initialResponse]);
-      if (initialResponse.parentMessageId != null) {
-        store.set(siblingIdxFamily(siblingKey(initialResponse.parentMessageId)), 0);
-      }
-    } else {
-      setMessages([...submissionMessages, currentMsg, initialResponse]);
+    setMessages(shownTurnMessages(turn));
+    if (!turn.regenerateShaped && !isContinued) {
+      store.set(sentMessageFamily(index), currentMsg.messageId);
+    }
+    if (turn.regenerateShaped && initialResponse.parentMessageId != null) {
+      store.set(siblingIdxFamily(siblingKey(initialResponse.parentMessageId)), 0);
     }
 
     /** Carries the submitted choice through the first saved-chat event instead of re-deriving
@@ -341,6 +360,10 @@ export function useTurns(
      *  send never has to unwind the guard, and `ask` runs to completion synchronously, which is
      *  the whole window it has to cover. */
     askInFlightRef.current = true;
+    store.set(heldSendFamily(getReasoningStateKey(conversationId, index)), null);
+    if (turn.newChatPath != null) {
+      adoptFirstQueue(store, cachedMessages);
+    }
     setSubmissionStart(Date.now());
     store.set(launchedConversationFamily(index), submission.conversation);
     setSubmission(submission);

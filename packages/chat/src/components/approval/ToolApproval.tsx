@@ -1,4 +1,5 @@
 import { useId, useContext, useEffect, useMemo } from 'react';
+import { useSetAtom } from 'jotai';
 import { cn, Button, useLocalize, TextareaAutosize } from '@librechat/client';
 import {
   X,
@@ -26,6 +27,8 @@ import { useOptionalChatSurface } from '../../react/subagents/surface';
 import { forceResize, insertTextAtCursor } from '../../core/textarea';
 import { useComposerPresentsApproval } from '../../react/approval';
 import { useApprovalContext, useResumeSubmit } from './context';
+import { approvalTextAtom } from '../../react/parts/unsent';
+import { getSubmitFailure } from '../../react/parts/ask';
 import { ChatContext } from '../../react/chat/context';
 import AutoHeight from '../parts/AutoHeight';
 
@@ -160,6 +163,14 @@ export default function ToolApproval({
   const allowAlways = canAllowAlways && active === 'approve' && decisionDraft.allowAlways === true;
   const updateDecisionDraft = (updates: Partial<typeof decisionDraft>) =>
     setDecisionDraft(actionId, toolCallId, { ...decisionDraft, ...updates });
+  const setApprovalText = useSetAtom(approvalTextAtom);
+  const typeDecisionText = (field: 'editText' | 'responseText' | 'reason', value: string) => {
+    updateDecisionDraft({ [field]: value });
+    setApprovalText((texts) => ({
+      ...texts,
+      [actionId]: { ...texts[actionId], [`${toolCallId}:${field}`]: value },
+    }));
+  };
 
   useEffect(() => {
     registerToolCall(actionId, toolCallId);
@@ -169,6 +180,7 @@ export default function ToolApproval({
   }, [registerToolCall, unregisterToolCall, actionId, toolCallId]);
 
   const status = getStatus(actionId);
+  const failure = getSubmitFailure(status);
   /** A view with no way to resume keeps every control disabled and says why, so a decision is
    *  never taken in and dropped. */
   const locked =
@@ -458,7 +470,7 @@ export default function ToolApproval({
             <TextareaAutosize
               value={editText}
               disabled={locked}
-              onChange={(e) => updateDecisionDraft({ editText: e.target.value })}
+              onChange={(e) => typeDecisionText('editText', e.target.value)}
               onKeyDown={handleEditKeyDown}
               minRows={3}
               maxRows={16}
@@ -480,7 +492,7 @@ export default function ToolApproval({
           <TextareaAutosize
             value={responseText}
             disabled={locked}
-            onChange={(e) => updateDecisionDraft({ responseText: e.target.value })}
+            onChange={(e) => typeDecisionText('responseText', e.target.value)}
             onKeyDown={handleTextKeyDown}
             minRows={2}
             maxRows={12}
@@ -495,7 +507,7 @@ export default function ToolApproval({
           <TextareaAutosize
             value={reason}
             disabled={locked}
-            onChange={(e) => updateDecisionDraft({ reason: e.target.value })}
+            onChange={(e) => typeDecisionText('reason', e.target.value)}
             onKeyDown={handleTextKeyDown}
             minRows={1}
             maxRows={6}
@@ -523,16 +535,10 @@ export default function ToolApproval({
           >
             {submitLabel}
           </Button>
-          {status === 'expired' && (
+          {failure && (
             <span className="text-text-warning flex items-center text-xs">
               <TriangleAlert className="me-1.5 h-4 w-4" aria-hidden="true" />
-              {localize('com_ui_approval_expired')}
-            </span>
-          )}
-          {status === 'error' && (
-            <span className="text-text-warning flex items-center text-xs">
-              <TriangleAlert className="me-1.5 h-4 w-4" aria-hidden="true" />
-              {localize('com_ui_approval_error')}
+              {localize(failure)}
             </span>
           )}
         </div>

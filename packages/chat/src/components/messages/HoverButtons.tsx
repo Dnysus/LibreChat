@@ -1,12 +1,6 @@
 import React, { useState, useMemo, useCallback, useContext, memo } from 'react';
 import { Copy, Check, Trash2 } from 'lucide';
 import {
-  getSpeechText,
-  findMessageById,
-  isUserInitiatedCompaction,
-  isRetiredEndpoint,
-} from 'librechat-data-provider';
-import {
   Button,
   EditIcon,
   MorphIcon,
@@ -15,9 +9,17 @@ import {
   TooltipAnchor,
   RegenerateIcon,
 } from '@librechat/client';
+import {
+  getSpeechText,
+  findMessageById,
+  isUserInitiatedCompaction,
+  isRetiredEndpoint,
+  withoutFilePlaceholders,
+} from 'librechat-data-provider';
 import type { TConversation, TMessage, TFeedback } from 'librechat-data-provider';
 import type { NamedExoticComponent, ReactNode } from 'react';
 import type { MessageUsageProps } from '../../react/messages/host';
+import type { FeedbackHandler } from './Feedback';
 import {
   MessageAudioSlot,
   MessageUsageSlot,
@@ -50,13 +52,15 @@ type THoverButtons = {
   getLatestMessageId?: () => string | undefined;
   isLast: boolean;
   index: number;
-  handleFeedback?: ({ feedback }: { feedback: TFeedback | undefined }) => void;
+  handleFeedback?: FeedbackHandler;
   /** The rating a surface holds since its last successful write, cleared ones included, drawn in
    *  place of the message's stored one. */
   rating?: { feedback: TFeedback | undefined };
   /** Controls this row leaves out whatever the message supports. Every control is offered when
    *  absent, as in LibreChat's own chat view. */
   withheld?: ReadonlySet<ToolbarAction>;
+  /** A surface's own buttons, after the toolbar's. Keep the same element between renders. */
+  extra?: ReactNode;
 };
 
 /** A toolbar control a surface can leave out of its rows. */
@@ -103,7 +107,7 @@ const noCompaction = () => false;
  */
 const CONCEALED = 'max-lg:hidden lg:invisible';
 
-const HoverButton = memo(
+export const HoverButton: NamedExoticComponent<HoverButtonProps> = memo(
   ({
     id,
     onClick,
@@ -148,9 +152,13 @@ const HoverButton = memo(
 HoverButton.displayName = 'HoverButton';
 
 type ToolbarIcons = Record<
-  'copy' | 'copied' | 'edit' | 'regenerate' | 'continue' | 'delete',
+  'copy' | 'copied' | 'edit' | 'regenerate' | 'regenerating' | 'continue' | 'delete',
   ReactNode
 >;
+
+/** The least time Regenerate stays turned and disabled after a click, so a fast start cannot be
+ *  sent twice and the turn always completes. */
+const REGENERATE_HOLD = 1000;
 
 let toolbarIcons: ToolbarIcons | undefined;
 
@@ -168,6 +176,12 @@ function getToolbarIcons(): ToolbarIcons {
     copied: <MorphIcon icon={Check} size="1.1875rem" />,
     edit: <EditIcon size="19" />,
     regenerate: <RegenerateIcon size="19" />,
+    /** One full turn: `animate-spin` turns once a second, the length of the hold. */
+    regenerating: (
+      <span className="flex animate-spin motion-reduce:animate-none">
+        <RegenerateIcon size="19" />
+      </span>
+    ),
     continue: <ContinueIcon className="size-4.75" />,
   };
   return toolbarIcons;
@@ -232,6 +246,7 @@ const Toolbar: NamedExoticComponent<MessageToolbarProps> = memo(function Toolbar
   isSubmitting,
   readOnly,
   withheld = noneWithheld,
+  extra,
 }: MessageToolbarProps): ReactNode {
   const localize = useLocalize();
   const [isCopied, setIsCopied] = useState(false);
@@ -298,7 +313,10 @@ const Toolbar: NamedExoticComponent<MessageToolbarProps> = memo(function Toolbar
 
   /** Resolved only if the row has nothing to replay, because the artifact check
    *  inside parses markdown. */
-  const getHasEditablePart = useCallback(() => hasEditablePart(message), [message]);
+  const getHasEditablePart = useCallback(
+    () => hasEditablePart({ content: withoutFilePlaceholders(message.content, message.files) }),
+    [message],
+  );
 
   /** A pending queued follow-up is a generation about to start: no rerun or
    *  continuation may race it, exactly as while a run is submitting. */
@@ -341,6 +359,20 @@ const Toolbar: NamedExoticComponent<MessageToolbarProps> = memo(function Toolbar
     enterEdit();
   }, [isEditing, enterEdit]);
   const handleCopy = useCallback(() => copyToClipboard(setIsCopied), [copyToClipboard]);
+  const [regenerating, setRegenerating] = useState(false);
+  const regenerateTimer = React.useRef<ReturnType<typeof setTimeout>>();
+  React.useEffect(() => () => clearTimeout(regenerateTimer.current), []);
+  const onRegenerate = useCallback(() => {
+    if (regenerateTimer.current != null) {
+      return;
+    }
+    setRegenerating(true);
+    regenerateTimer.current = setTimeout(() => {
+      regenerateTimer.current = undefined;
+      setRegenerating(false);
+    }, REGENERATE_HOLD);
+    regenerate();
+  }, [regenerate]);
   const onContinue = useCallback(
     (e?: React.MouseEvent<HTMLButtonElement>) => e && handleContinue(e),
     [handleContinue],
@@ -407,7 +439,8 @@ const Toolbar: NamedExoticComponent<MessageToolbarProps> = memo(function Toolbar
           aria-label={localize('com_ui_delete_message')}
           aria-description={deleteReason}
           aria-disabled={deleteReason ? true : undefined}
-          destructive
+          plain
+          className="mt-1.5"
           onClick={() => {
             if (deleteReason) return;
             setMenuOpen(false);
@@ -453,6 +486,7 @@ const Toolbar: NamedExoticComponent<MessageToolbarProps> = memo(function Toolbar
             isCopied ? localize('com_ui_copied_to_clipboard') : localize('com_ui_copy_to_clipboard')
           }
           icon={isCopied ? icons.copied : icons.copy}
+          isActive={isCopied}
           isLast={isLast}
           disabled={!canCopy}
           reveal={playground ? false : !isLast || (isSubmitting && isCreatedByUser)}
@@ -499,9 +533,10 @@ const Toolbar: NamedExoticComponent<MessageToolbarProps> = memo(function Toolbar
         !isActiveStreamingMessage &&
         !withheld.has('regenerate') && (
           <HoverButton
-            onClick={regenerate}
+            onClick={onRegenerate}
             title={localize('com_ui_regenerate')}
-            icon={icons.regenerate}
+            icon={regenerating ? icons.regenerating : icons.regenerate}
+            disabledReason={regenerating ? localize('com_ui_regenerating') : undefined}
             isLast={isLast}
             concealed={!regenerateEnabled}
             dataTestId={isLast ? 'regenerate-generation-button' : undefined}
@@ -521,6 +556,7 @@ const Toolbar: NamedExoticComponent<MessageToolbarProps> = memo(function Toolbar
             dataTestId={isLast ? 'continue-generation-button' : undefined}
           />
         )}
+      {extra}
       {!renderPlaygroundGap &&
         (canRate || canDelete ? (
           menu

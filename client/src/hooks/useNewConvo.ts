@@ -3,7 +3,14 @@ import { useAtom, useStore, useSetAtom } from 'jotai';
 import { useQueryClient } from '@tanstack/react-query';
 import { useRecoilValue, useRecoilCallback } from 'recoil';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { filesFamily, isSubmittingFamily, submissionByIndex } from '@librechat/chat/react';
+import {
+  filesFamily,
+  heldSendFamily,
+  submissionByIndex,
+  isSubmittingFamily,
+  returnedDraftFamily,
+  getReasoningStateKey,
+} from '@librechat/chat/react';
 import {
   Constants,
   QueryKeys,
@@ -53,7 +60,6 @@ import {
   retainFileDeletion,
   failedFileIdsFrom,
   logger,
-  setDocumentTitle,
 } from '~/utils';
 import { useDeleteFilesMutation, useGetEndpointsQuery, useGetStartupConfig } from '~/data-provider';
 import { guardPlaygroundNavigation } from '~/components/Chat/Playground/state';
@@ -150,7 +156,7 @@ const useNewConvo = (index = 0, { routed = true }: { routed?: boolean } = {}) =>
         keepAddedConvos?: boolean,
         disableFocus?: boolean,
         _disableParams?: boolean,
-        replaceNavigation = false,
+        replaceNavigation?: boolean,
       ) => {
         const { endpoint = null } = conversation;
         const readOnly =
@@ -306,10 +312,6 @@ const useNewConvo = (index = 0, { routed = true }: { routed?: boolean } = {}) =>
           !modelsData &&
           !replaceNavigation
         ) {
-          const appTitle = localStorage.getItem(LocalStorageKeys.APP_TITLE) ?? '';
-          if (appTitle) {
-            setDocumentTitle(appTitle, true);
-          }
           const path = `/c/${Constants.NEW_CONVO}${getParams(conversation)}`;
           /** Honor disableFocus here too: the transient focus intent survives
            * follow-up navigations (unlike the old location.state), so e.g.
@@ -317,13 +319,16 @@ const useNewConvo = (index = 0, { routed = true }: { routed?: boolean } = {}) =>
           if (!disableFocus) {
             requestChatFocus();
           }
-          navigate(path);
+          /** A switch of model, preset or agent made on the new chat stays in that chat, so
+           * the chat route must not take the new entry for a request to start over. */
+          const inPlace = window.location.pathname.endsWith(`/c/${Constants.NEW_CONVO}`);
+          navigate(path, { state: { inPlace } });
           return;
         }
 
         const path = `/c/${conversation.conversationId}${getParams(conversation)}`;
         if (!disableFocus) {
-          requestChatFocus();
+          requestChatFocus({ yields: replaceNavigation });
         }
         navigate(path, { replace: true, ...(queueState && { state: queueState }) });
       },
@@ -443,6 +448,9 @@ const useNewConvo = (index = 0, { routed = true }: { routed?: boolean } = {}) =>
       });
 
       if (conversation.conversationId === Constants.NEW_CONVO && !modelsData && !keepsComposer) {
+        const heldKey = getReasoningStateKey(Constants.NEW_CONVO, index);
+        jotaiStore.set(heldSendFamily(heldKey), null);
+        jotaiStore.set(returnedDraftFamily(heldKey), null);
         const sourceDraftId =
           !prevConversation?.conversationId ||
           prevConversation.conversationId === Constants.NEW_CONVO

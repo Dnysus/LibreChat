@@ -155,6 +155,41 @@ describe('handleFrame', () => {
     );
   });
 
+  it('hydrates inline created and sync on an initial stream and keeps delivering live steps', async () => {
+    const { host, emit } = attach({ isResume: false });
+    const liveDelta = {
+      event: StepEvents.ON_MESSAGE_DELTA,
+      data: { id: 'step-1', delta: { content: { type: 'text', text: 'world' } } },
+    };
+
+    await emit({
+      type: 'created',
+      data: { created: true, message: { ...userMessage, messageId: 'u-2' } },
+    } as ChatEvent);
+    await emit({
+      type: 'sync',
+      data: {
+        sync: true,
+        resumeState: {
+          runSteps: [],
+          aggregatedContent: [{ type: 'text', text: 'Hello ' }],
+          userMessage: { ...userMessage, messageId: 'u-2' },
+          responseMessageId: 'u-2_',
+          conversationId: 'c-1',
+        },
+        pendingEvents: [],
+      },
+    } as ChatEvent);
+    await emit({ type: 'step', data: liveDelta } as ChatEvent);
+
+    expect(host.events.createdHandler).toHaveBeenCalledTimes(1);
+    expect(host.events.syncStepMessage).toHaveBeenCalledTimes(1);
+    expect(host.events.stepHandler).toHaveBeenCalledWith(
+      liveDelta,
+      expect.objectContaining({ userMessage: expect.objectContaining({ messageId: 'u-2' }) }),
+    );
+  });
+
   it('settles a final frame and publishes the run end', async () => {
     const { host, run, emit } = attach();
     const responseMessage = { messageId: 'r-1', conversationId: 'c-1' } as TMessage;
@@ -175,6 +210,52 @@ describe('handleFrame', () => {
     );
     expect(host.cache.removeActiveJob).toHaveBeenCalledWith('c-1');
     expect(run.stream?.signal.aborted).toBe(true);
+  });
+
+  it('renews the active run before finalHandler when final arrives without created or sync', async () => {
+    const { host, emit } = attach();
+    const responseMessage = { messageId: 'r-1', conversationId: 'c-1' } as TMessage;
+    await emit({
+      type: 'final',
+      data: { final: true, conversation: { conversationId: 'c-1' }, responseMessage },
+    } as ChatEvent);
+    expect(host.pane.renewActiveRun).toHaveBeenCalledTimes(1);
+    expect((host.pane.renewActiveRun as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(
+      (host.events.finalHandler as jest.Mock).mock.invocationCallOrder[0],
+    );
+  });
+
+  it('does not renew the active run a second time at final after created', async () => {
+    const { host, emit } = attach();
+    await emit({
+      type: 'created',
+      data: { created: true, message: { ...userMessage, messageId: 'u-2' } },
+    } as ChatEvent);
+    await emit({
+      type: 'final',
+      data: {
+        final: true,
+        conversation: { conversationId: 'c-1' },
+        responseMessage: { messageId: 'r-1', conversationId: 'c-1' },
+      },
+    } as ChatEvent);
+    expect(host.pane.renewActiveRun).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['aborted', { aborted: true, responseMessage: { messageId: 'r-1', conversationId: 'c-1' } }],
+    ['earlyAbort', { earlyAbort: true }],
+    [
+      'unfinished',
+      { responseMessage: { messageId: 'r-1', conversationId: 'c-1', unfinished: true } },
+    ],
+  ])('does not renew the active run for a %s final-only frame', async (_label, extra) => {
+    const { host, emit } = attach();
+    await emit({
+      type: 'final',
+      data: { final: true, conversation: { conversationId: 'c-1' }, ...extra },
+    } as ChatEvent);
+    expect(host.pane.renewActiveRun).not.toHaveBeenCalled();
   });
 
   it('adopts promoted steers before converting the leftovers the final still reports', async () => {
@@ -245,6 +326,33 @@ describe('handleFrame', () => {
 });
 
 describe('handleSync', () => {
+  it('hands over the attachments a run sent before this reader joined, for the resumed reply', async () => {
+    const { host, emit } = attach({ isResume: true });
+    const data = { file_id: 'file-1', messageId: 'r-1', conversationId: 'c-1', toolCallId: 't-1' };
+    await emit({
+      type: 'sync',
+      data: {
+        sync: true,
+        resumeState: {
+          runSteps: [],
+          userMessage: { messageId: 'u-1', parentMessageId: 'root', text: 'Hello' },
+          responseMessageId: 'r-1',
+          conversationId: 'c-1',
+        },
+        pendingEvents: [{ event: 'attachment', data }],
+      },
+    } as ChatEvent);
+    expect(host.events.attachmentHandler).toHaveBeenCalledTimes(1);
+    expect(host.events.attachmentHandler).toHaveBeenCalledWith({
+      data,
+      replayed: true,
+      submission: expect.objectContaining({
+        initialResponse: expect.objectContaining({ messageId: 'r-1' }),
+      }),
+    });
+    expect(host.events.stepHandler).not.toHaveBeenCalled();
+  });
+
   it('keeps the summary placeholder pending when sync replaces the replayed run step', async () => {
     const { host, emit } = attach({ isResume: true });
     host.messages.set([userMessage, submission.initialResponse as TMessage]);

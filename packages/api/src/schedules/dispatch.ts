@@ -12,11 +12,14 @@ import type { ServerRequest } from '../types/http';
 import type { ConversationClaim } from './claim';
 import { canSettleScheduleInitialization, registerFixedOccurrenceJob } from './occurrence';
 import { isValidMessageId, MAX_RESPONSE_MESSAGE_ID_LENGTH } from '../utils/message';
+import { AGENT_GONE, classifyTurnFailure } from '../agents/authority/settle';
 import { verifyFixedScheduleToken } from '../crypto/jwt';
-import { captureScheduleFireContext } from './trigger';
+import { isRedisOutage } from '../stream/redisOutage';
+import { isManualFire } from '../agents/chat/origin';
 import { isPrivateScheduleStream } from './private';
+import { captureTurnOrigin } from './trigger';
 
-type FixedDispatch = Parameters<ScheduleMethods['getFixedScheduleJob']>[0] & {
+export type FixedDispatch = Parameters<ScheduleMethods['getFixedScheduleJob']>[0] & {
   anchor: string;
   agentId: string;
   configRevision?: number;
@@ -50,7 +53,7 @@ export function fixedDispatchAnchor(envelope: AgentTriggerEnvelope): string | un
 
 /** Verify before middleware can rewrite the signed submission. The controller only trusts this context. */
 export const authenticateFixedDispatch: RequestHandler = (incoming, res, next) => {
-  const req = incoming as ServerRequest & { _isAgentTrigger?: boolean };
+  const req = incoming as ServerRequest;
   const body = incoming.body as Record<string, unknown>;
   const user = req.user;
   const scope =
@@ -63,8 +66,7 @@ export const authenticateFixedDispatch: RequestHandler = (incoming, res, next) =
     res.status(404).json({ error: 'Not found' });
     return;
   }
-  req._isAgentTrigger = true;
-  const fire = captureScheduleFireContext(incoming);
+  const fire = captureTurnOrigin(incoming, true);
   if (
     !fire ||
     body.fixedDispatchVersion !== 1 ||
@@ -109,6 +111,11 @@ export const authenticateFixedDispatch: RequestHandler = (incoming, res, next) =
   });
   next();
 };
+
+/** Puts back what `authenticateFixedDispatch` verified in the process that took the request. */
+export function restoreFixedDispatch(req: object, dispatch: FixedDispatch): void {
+  requests.set(req, dispatch);
+}
 
 export function readFixedDispatch(req: object): FixedDispatch | undefined {
   return requests.get(req);
@@ -222,13 +229,13 @@ export function rejectLegacyFixedDispatch(input: {
 
 export async function checkFixedDispatchLive(
   ref: ReturnType<typeof readFixedDispatch>,
-  req: Parameters<typeof captureScheduleFireContext>[0],
+  req: Parameters<typeof captureTurnOrigin>[0],
   isLive: ScheduleExecutionMethods['isScheduleLive'],
 ): Promise<void> {
   if (!ref) return;
   if (
     !(await isLive(ref.scheduleId, ref.configRevision, {
-      automatic: req._isManualScheduledFire !== true,
+      automatic: !isManualFire(req),
       scheduledFor: ref.scheduledFor,
       fixed: { ...ref, dispatch: true },
       policy: true,
@@ -271,7 +278,8 @@ export function createFixedDispatchOutcome(
         streamId,
         {
           scheduleOutcome: outcome.status,
-          // scheduleOutcomeError may hold durable MCP authorization receipts.
+          // Both stores keep an MCP authorization receipt already held here over a plain message.
+          ...(outcome.error && { scheduleOutcomeError: outcome.error }),
         },
         createdAt,
       );
@@ -295,7 +303,10 @@ type Writer = Pick<ReturnType<typeof createFixedOccurrenceWriter>, 'drain'>;
 type Snapshots = Parameters<Writer['drain']>[0];
 type Log = Pick<typeof logger, 'warn'>;
 
-type Outcome = Pick<RecordScheduleOutcomeInput, 'status' | 'error' | 'clearConversationId'>;
+type Outcome = Pick<
+  RecordScheduleOutcomeInput,
+  'status' | 'error' | 'clearConversationId' | 'onlyStarted'
+>;
 type LegacyIdentity = Pick<RecordScheduleOutcomeInput, 'conversationId' | 'checkpointNamespace'> & {
   scheduleId: string | null;
   scheduledFor: RecordScheduleOutcomeInput['scheduledFor'] | null;
@@ -304,6 +315,7 @@ type LegacyIdentity = Pick<RecordScheduleOutcomeInput, 'conversationId' | 'check
 interface ScheduleDispatch {
   outcome: (config: {
     scheduled: boolean;
+    triggered?: boolean;
     isNew: boolean;
     read: () => LegacyIdentity & Owner & { streamId: string };
     trigger: (
@@ -313,6 +325,18 @@ interface ScheduleDispatch {
     ) => Promise<boolean>;
   }) => {
     settle: (outcome: Outcome) => Promise<boolean>;
+    settleUnclaimed: (
+      jobLost: () => Promise<boolean>,
+      onStopped: () => Promise<unknown>,
+    ) => Promise<void>;
+    settleFailure: (input: {
+      finalized: boolean;
+      pausePersistenceFailed: boolean;
+      error: unknown;
+      finalizationError?: unknown;
+      aborted?: boolean;
+      jobLost: (error?: unknown) => Promise<boolean>;
+    }) => Promise<void>;
     terminalRecorded: () => boolean;
     shouldSettleInitialization: (finalized: boolean, createdAt?: number) => boolean;
   };
@@ -385,7 +409,7 @@ interface ScheduleDispatch {
 
 /** Controller adapter: ordinary chat keeps its public job and acknowledgement. */
 export function createScheduleDispatch(
-  req: Parameters<typeof captureScheduleFireContext>[0],
+  req: Parameters<typeof captureTurnOrigin>[0],
   registry: Registry,
   jobs: Parameters<typeof createFixedDispatchJob>[4] &
     Pick<GenerationJobManagerClass, 'updateMetadata'> &
@@ -430,33 +454,86 @@ export function createScheduleDispatch(
   };
   return {
     stage,
-    outcome({ scheduled, isNew, read, trigger }) {
+    outcome({ scheduled, triggered = false, isNew, read, trigger }) {
       let recorded = false;
-      return {
-        async settle({ status, error, clearConversationId = false }) {
-          const {
+      const settleOutcome = async ({
+        status,
+        error,
+        /** A new chat whose agent is gone was never made. */
+        clearConversationId = isNew && error === AGENT_GONE,
+        onlyStarted,
+      }: Outcome) => {
+        const {
+          scheduleId,
+          scheduledFor,
+          conversationId,
+          checkpointNamespace,
+          streamId,
+          jobCreatedAt,
+        } = read();
+        const info = {
+          status,
+          error,
+          clearConversationId,
+          conversationId,
+          jobCreatedAt,
+          ...(onlyStarted && { onlyStarted: true }),
+        };
+        if (!scheduleId) return trigger({ ...info, checkpointNamespace });
+        return stage({ status, error }, streamId, jobCreatedAt, async () => {
+          if (status !== 'requires_action' && recorded) return true;
+          const result = await record({
+            ...info,
             scheduleId,
-            scheduledFor,
-            conversationId,
-            checkpointNamespace,
+            scheduledFor: scheduledFor as RecordScheduleOutcomeInput['scheduledFor'],
             streamId,
-            jobCreatedAt,
-          } = read();
-          const info = { status, error, clearConversationId, conversationId, jobCreatedAt };
-          if (!scheduleId) return trigger({ ...info, checkpointNamespace });
-          return stage({ status, error }, streamId, jobCreatedAt, async () => {
-            if (status !== 'requires_action' && recorded) return true;
-            const result = await record({
-              ...info,
-              scheduleId,
-              scheduledFor: scheduledFor as RecordScheduleOutcomeInput['scheduledFor'],
-              streamId,
-              ...(status === 'requires_action' &&
-                checkpointNamespace != null && { checkpointNamespace }),
-            });
-            if (result && status !== 'requires_action') recorded = true;
-            return result;
+            ...(status === 'requires_action' &&
+              checkpointNamespace != null && { checkpointNamespace }),
           });
+          if (result && status !== 'requires_action') recorded = true;
+          return result;
+        });
+      };
+      return {
+        settle: settleOutcome,
+        async settleUnclaimed(jobLost, onStopped) {
+          if ((scheduled || triggered) && (await jobLost())) {
+            await settleOutcome({
+              status: 'interrupted',
+              error: 'Generation interrupted',
+              onlyStarted: true,
+            });
+            return;
+          }
+          await onStopped();
+        },
+        async settleFailure({
+          finalized,
+          pausePersistenceFailed,
+          error,
+          finalizationError,
+          aborted = false,
+          jobLost,
+        }) {
+          if (recorded) return;
+          if (finalized) {
+            await settleOutcome(classifyTurnFailure(error, aborted));
+            return;
+          }
+          if (
+            !pausePersistenceFailed &&
+            (scheduled || triggered) &&
+            (await jobLost(finalizationError))
+          ) {
+            const classified = classifyTurnFailure(error, aborted);
+            let failure: Outcome = { status: 'error', error: 'Generation failed' };
+            if (isRedisOutage(finalizationError) || classified.status === 'interrupted') {
+              failure = { status: 'interrupted', error: 'Generation interrupted' };
+            } else if (classified.status === 'skipped_balance') {
+              failure = { status: 'skipped_balance' };
+            }
+            await settleOutcome({ ...failure, onlyStarted: true });
+          }
         },
         terminalRecorded: () => recorded,
         shouldSettleInitialization: (finalized, createdAt) =>
@@ -493,7 +570,7 @@ export function createScheduleDispatch(
     checkLegacy(id, revision, scheduledFor) {
       if (!id || ref) return;
       return live(id, revision as number | undefined, {
-        automatic: req._isManualScheduledFire !== true,
+        automatic: !isManualFire(req),
         policy: true,
         // Validate this occurrence's recorded destination, not a later schedule pin.
         scheduledFor: scheduledFor as RecordScheduleOutcomeInput['scheduledFor'],

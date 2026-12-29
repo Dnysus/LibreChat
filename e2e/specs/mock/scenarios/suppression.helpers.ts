@@ -71,7 +71,9 @@ export function syntheticRoot(): string {
 
   for (const file of [
     'scripts/static-checks.mts',
+    'scripts/static-checks-pool.mts',
     'scripts/diagnostics.mts',
+    'scripts/diagnostics-lint.mts',
     /** The suppressions check runs the comparison's spec before it reads the baseline. */
     'scripts/diagnostics.test.mts',
     'scripts/i18n.mts',

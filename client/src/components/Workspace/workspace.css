@@ -33,6 +33,30 @@
 [data-workspace-actions] button[aria-label]:has(> svg:only-child) {
   width: 2.25rem;
   height: 2.25rem;
+  /* A labeled button's side padding would leave its icon too little room. */
+  padding-inline: 0;
+}
+
+/* A page that edits one item puts its way back in the search slot. The section's name then
+   stays for screen readers only, and the way back leads the bar at its full width. */
+[data-workspace-bar]:has([data-workspace-back]) [data-workspace-title] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+
+[data-workspace-bar]:has([data-workspace-back]) [data-workspace-search] {
+  order: 0;
+  width: auto;
+  /* Asks for a readable part of the name, not for all of it, so on a phone a long name is cut
+     short instead of pushing the way back onto a second row. */
+  flex: 1 1 8rem;
 }
 
 /* An empty or no-match list fills the page area and sits in its middle, the same in every
@@ -44,6 +68,13 @@
 
 /* A page that lays out its own bounded panes, such as a project's instructions, files and
    chats, keeps each pane's empty state inside its pane. */
-[data-workspace] [data-workspace-panes] [data-empty-state] {
+:is(
+    [data-workspace-panes],
+    [data-workspace-editor],
+    [data-workspace-wide],
+    [data-workspace='insights'],
+    [data-workspace='marketplace']
+  )
+  [data-empty-state] {
   min-height: 0;
 }

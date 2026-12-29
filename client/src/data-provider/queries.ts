@@ -197,6 +197,7 @@ export const useConversationsInfiniteQuery = (
     endpoints,
     hasFiles,
     sharedOnly,
+    pinned,
   } = params;
 
   return useInfiniteQuery<ConversationListResponse>({
@@ -217,6 +218,7 @@ export const useConversationsInfiniteQuery = (
         endpoints,
         hasFiles,
         sharedOnly,
+        pinned,
       },
     ],
     queryFn: async ({ pageParam }) => {
@@ -232,6 +234,7 @@ export const useConversationsInfiniteQuery = (
         endpoints,
         hasFiles,
         sharedOnly,
+        pinned,
         cursor: pageParam?.toString(),
       });
       /* A row's own `isArchived` decides what its menu offers, so a backend that predates
@@ -476,7 +479,8 @@ export const useGetPromptGroup = (
     {
       refetchOnWindowFocus: false,
       refetchOnReconnect: false,
-      refetchOnMount: false,
+      /* A refusal or failure is asked about again: it may no longer hold. */
+      refetchOnMount: (query) => query.state.status === 'error',
       retry: false,
       ...config,
       enabled: config?.enabled !== undefined ? config.enabled : true,

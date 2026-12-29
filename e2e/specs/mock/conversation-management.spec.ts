@@ -1,4 +1,5 @@
 import type { Locator, Page, Request } from '@playwright/test';
+import en from '../../../client/src/locales/en/translation.json';
 import {
   conversationRow,
   MOCK_ENDPOINTS,
@@ -12,6 +13,8 @@ import {
 } from './helpers';
 import { expect, test, unroute } from './fixtures';
 import { openSidebar } from './scenarios/sidebar';
+import { getE2EUser } from '../../setup/user';
+import { clearUserConversations } from './db';
 
 function uniqueLabel(prefix: string) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -70,13 +73,13 @@ async function readTitleStream(page: Page, conversationId: string, authorization
 
 async function openConversationMenu(conversation: Locator) {
   await conversation.hover();
-  await conversation.getByRole('button', { name: 'Conversation Menu Options' }).click();
+  await conversation.getByRole('button', { name: 'Conversation menu options' }).click();
 }
 
 async function renameConversation(page: Page, conversation: Locator, title: string) {
   await openConversationMenu(conversation);
   await page.getByRole('menuitem', { name: 'Rename' }).click();
-  const titleInput = conversation.getByRole('textbox', { name: 'New Conversation Title' });
+  const titleInput = conversation.getByRole('textbox', { name: 'New conversation title' });
   await expect(titleInput).toBeVisible();
   await titleInput.fill(title);
   await conversation.getByRole('button', { name: 'Save' }).click();
@@ -84,6 +87,11 @@ async function renameConversation(page: Page, conversation: Locator, title: stri
 }
 
 test.describe('conversation management', () => {
+  /** An answering chat moves to the Running group at the top of the sidebar. Unread replies that
+   *  other specs left behind push the chat's own row down, so using it scrolls the list, and the
+   *  virtualized list then drops the moved row from the page. */
+  test.beforeEach(() => clearUserConversations(getE2EUser().email));
+
   test('loads a past sidebar conversation with its message history', async ({ page }) => {
     test.setTimeout(90000);
     const firstLabel = uniqueLabel('sidebar-history-first');
@@ -152,7 +160,7 @@ test.describe('conversation management', () => {
       }
       const row = conversationRow(page, conversationUrl);
       await expect(row).toContainText(originalTitle);
-      await expect(row.getByRole('button', { name: /, Generating\.\.\.$/ })).toBeVisible();
+      await expect(row.getByRole('link', { name: /, Generating\.\.\.$/ })).toBeVisible();
       await row.click({ button: 'right' });
       const menu = page.getByRole('menu');
       await expect(menu).toBeVisible();
@@ -169,13 +177,13 @@ test.describe('conversation management', () => {
         contentType: 'image/png',
       });
       await expect(page).toHaveURL(background ? /\/c\/new$/ : conversationUrl);
-      await expect(row.getByRole('button', { name: /, Generating\.\.\.$/ })).toBeVisible();
+      await expect(row.getByRole('link', { name: /, Generating\.\.\.$/ })).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(menu).toBeHidden();
-      await expect(row.getByRole('button', { name: 'Conversation Menu Options' })).toBeFocused();
+      await expect(row.getByRole('button', { name: 'Conversation menu options' })).toBeFocused();
       await row.click({ button: 'right' });
       await page.getByRole('menuitem', { name: 'Rename' }).click();
-      const titleInput = row.getByRole('textbox', { name: 'New Conversation Title' });
+      const titleInput = row.getByRole('textbox', { name: 'New conversation title' });
       await titleInput.fill(renamedTitle);
       const [renamed] = await Promise.all([
         page.waitForResponse(
@@ -187,7 +195,7 @@ test.describe('conversation management', () => {
       ]);
       expect(renamed.ok()).toBeTruthy();
       const renamedRow = row;
-      await expect(renamedRow.getByRole('button', { name: /, Generating\.\.\.$/ })).toBeVisible();
+      await expect(renamedRow.getByRole('link', { name: /, Generating\.\.\.$/ })).toBeVisible();
       if (background) {
         await renamedRow.click();
         await expect(page).toHaveURL(conversationUrl);
@@ -283,7 +291,7 @@ test.describe('conversation management', () => {
     await sendAndExpectReply(page, uniqueLabel('portal-context'));
     await page.getByRole('button', { name: 'Chat options' }).click();
     await page.getByTestId('share-conversation-menu-item').click();
-    const dialog = page.getByRole('dialog', { name: 'Share link to chat' });
+    const dialog = page.getByRole('dialog', { name: 'Share chat' });
     await expect(dialog).toBeVisible();
     await dialog.getByRole('button', { name: 'Create a shared link' }).click();
     const input = dialog.getByTestId('shared-link-url');
@@ -316,9 +324,9 @@ test.describe('conversation management', () => {
       await expect(page.getByRole('menuitem', { name: 'Rename', exact: true })).toBeDisabled();
       await expect(page.getByRole('menuitem', { name: 'Pin', exact: true })).toBeEnabled();
       await expect(page.getByRole('menuitem', { name: 'Archive', exact: true })).toBeEnabled();
-      await expect(row.getByRole('button', { name: /, Generating\.\.\.$/ })).toBeVisible();
+      await expect(row.getByRole('link', { name: /, Generating\.\.\.$/ })).toBeVisible();
       await page.keyboard.press('Escape');
-      await expect(row.getByRole('button', { name: 'Conversation Menu Options' })).toBeFocused();
+      await expect(row.getByRole('button', { name: 'Conversation menu options' })).toBeFocused();
     });
   }
 
@@ -342,10 +350,10 @@ test.describe('conversation management', () => {
     await expect(page.locator('#mobile-drawer')).toHaveCSS('visibility', 'hidden');
     await openSidebar(page);
     const row = conversationRow(page, conversationUrl);
-    await expect(row.getByRole('button', { name: /, Generating\.\.\.$/ })).toBeVisible();
+    await expect(row.getByRole('link', { name: /, Generating\.\.\.$/ })).toBeVisible();
     await row.click({ button: 'right' });
     await expect(page.getByRole('menu')).toBeVisible();
-    const trigger = row.getByRole('button', { name: 'Conversation Menu Options' });
+    const trigger = row.getByRole('button', { name: 'Conversation menu options' });
     const originalTrigger = await trigger.elementHandle();
     await page.keyboard.press('Escape');
     await expect(page.getByRole('menu')).toBeHidden();
@@ -383,7 +391,7 @@ test.describe('conversation management', () => {
         const { conversationId } = await run.json();
         await expect(messagesView(page).getByText('chunk-010')).toBeVisible();
         const row = conversationRow(page, new URL(`/c/${conversationId}`, page.url()).href);
-        await expect(row.getByRole('button', { name: /, Generating\.\.\.$/ })).toBeVisible();
+        await expect(row.getByRole('link', { name: /, Generating\.\.\.$/ })).toBeVisible();
         const titleRequest = async () => {
           const body = await (await request.get(`${fixture}/__e2e/requests`)).json();
           return body.requests.find(
@@ -395,7 +403,7 @@ test.describe('conversation management', () => {
           await expect.poll(async () => !!(await titleRequest())).toBe(true);
         await row.click({ button: 'right' });
         await page.getByRole('menuitem', { name: 'Rename' }).click();
-        await row.getByRole('textbox', { name: 'New Conversation Title' }).fill(renamedTitle);
+        await row.getByRole('textbox', { name: 'New conversation title' }).fill(renamedTitle);
         const [renameResponse] = await Promise.all([
           page.waitForResponse(
             (response) =>
@@ -488,13 +496,13 @@ test.describe('conversation management', () => {
       await expect.poll(titleRequested).toBe(true);
       const href = new URL(`/c/${conversationId}`, page.url()).href;
       const row = conversationRow(page, href);
-      await expect(row).toContainText('New Chat');
+      await expect(row).toContainText(en.com_ui_new_chat);
 
       // A follow-up neither waits for the held title nor cancels it.
       const followUp = await sendMessageAndWaitForCompletion(page, replyPrompt(second));
       expect((await followUp.json()).conversationId).toBe(conversationId);
       await expect(messagesView(page).getByText(replyText(second))).toBeVisible();
-      await expect(row).toContainText('New Chat');
+      await expect(row).toContainText(en.com_ui_new_chat);
       await expect.poll(() => titleRequests.streams).toBeGreaterThanOrEqual(2);
 
       await request.post(`${fixture}/__e2e/release`);

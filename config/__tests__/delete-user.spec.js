@@ -52,6 +52,7 @@ const mockMongoFavorites = {
 };
 
 const mockPurgeSubscriptions = jest.fn(async () => 0);
+const mockWithdrawConnections = jest.fn(async () => 0);
 jest.mock('../connect', () => jest.fn(async () => undefined));
 jest.mock('mongoose', () => ({ disconnect: jest.fn(async () => undefined) }));
 jest.mock('@librechat/data-schemas', () => ({
@@ -63,8 +64,10 @@ jest.mock('@librechat/data-schemas', () => ({
   tenantStorage: mockTenantStorage,
   createSubscriptions: () => ({ purge: mockPurgeSubscriptions }),
 }));
+/** The copy the script under test loaded, so that its error classes match. */
+let mockActualApi;
 jest.mock('@librechat/api', () => ({
-  ...jest.requireActual('@librechat/api'),
+  ...(mockActualApi = jest.requireActual('@librechat/api')),
   waitForKeyvRedisClient: jest.fn(async () => undefined),
   createStreamServices: jest.fn(() => ({ isRedis: true })),
   GenerationJobManager: {
@@ -79,6 +82,9 @@ jest.mock('@librechat/api', () => ({
   initializeFileStorage: (...args) => mockInitializeFileStorage(...args),
   openCheckpointDeletion: mockOpenCheckpointDeletion,
   deleteAllSharedLinksWithCleanup: mockDeleteAllSharedLinksWithCleanup,
+}));
+jest.mock('~/server/services/Events/tokens', () => ({
+  removal: { erase: mockWithdrawConnections },
 }));
 jest.mock('~/cache/getLogStores', () => jest.fn());
 jest.mock('~/server/services/Config/loadCustomConfig', () => mockLoadCustomConfig);
@@ -336,6 +342,15 @@ describe('Delete user CLI', () => {
     );
   });
 
+  it('reports success when removing the queued deliveries fails after the account is deleted', async () => {
+    mockMethods.deleteAgentTriggerDeliveriesByUser.mockRejectedValueOnce(
+      new Error('delivery store down'),
+    );
+
+    expect(await runCli()).toBe(0);
+    expect(mockMethods.cancelAgentTriggerUserPurge).not.toHaveBeenCalled();
+  });
+
   it('preserves code environment records when revocation marking fails', async () => {
     mockRevokeUserCodeEnvironmentWorkers.mockRejectedValueOnce(new Error('mongo unavailable'));
 
@@ -376,10 +391,13 @@ describe('Delete user CLI', () => {
         openCheckpointDeletion: mockOpenCheckpointDeletion,
         deleteSharedLinks: expect.any(Function),
         deleteSubscriptions: expect.any(Function),
+        withdrawTokenConnections: expect.any(Function),
       }),
     );
     await deps.deleteSubscriptions(USER_ID);
     expect(mockPurgeSubscriptions).toHaveBeenCalledWith(USER_ID);
+    await deps.withdrawTokenConnections(USER_ID);
+    expect(mockWithdrawConnections).toHaveBeenCalledWith(USER_ID);
     await deps.deleteSharedLinks(USER_ID);
     expect(mockDeleteAllSharedLinksWithCleanup).toHaveBeenCalledWith(USER_ID, {
       awaitCleanup: true,
@@ -404,6 +422,24 @@ describe('Delete user CLI', () => {
     expect(mockEraseUserData.mock.invocationCallOrder[0]).toBeLessThan(
       mockMethods.deleteUserById.mock.invocationCallOrder[0],
     );
+  });
+
+  it('tells the operator which file ids keep the account, without their names', async () => {
+    const printed = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockEraseUserData.mockImplementationOnce(async () => {
+      throw new mockActualApi.AccountFilesError([
+        { file_id: 'file-1', filename: 'private-name.csv', locked: true },
+      ]);
+    });
+
+    expect(await runCli()).toBe(1);
+
+    const output = printed.mock.calls.flat().join('\n');
+    printed.mockRestore();
+    expect(output).toContain('1 file(s) locked by an upload (file-1)');
+    expect(output).toContain('recover-code-uploads');
+    expect(output).not.toContain('private-name');
+    expect(mockMethods.deleteUserById).not.toHaveBeenCalled();
   });
 
   it('keeps file and MCP id-keyed cleanup in the deleted user tenant scope', async () => {

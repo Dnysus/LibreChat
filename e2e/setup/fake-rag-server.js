@@ -30,6 +30,10 @@
  *
  * `POST /__debug/stall` with `{ stall: true }` records file_search queries but never
  * answers them or `DELETE /documents`, standing in for a hung RAG API; reset or `{ stall: false }` clears it.
+ *
+ * `POST /__debug/embed` with `{ mode }` makes `POST /embed` go wrong after the file arrived:
+ * `fail` answers 200 with `status: false`, `drop` closes the connection and `hang` never answers.
+ * Reset or an empty mode clears it.
  */
 
 const http = require('http');
@@ -43,7 +47,7 @@ const PROBE_K = 10;
 const HIT_MARKER = 'rag-hit';
 const HOST = '127.0.0.1';
 
-/** @type {Array<{ file_id: string; filename: string; entity_id: string; bytes: number; auth: string }>} */
+/** @type {Array<{ file_id: string; filename: string; mimeType: string; entity_id: string; bytes: number; auth: string }>} */
 const embedded = [];
 /** @type {Array<{ file_id: string; query: string }>} */
 const queries = [];
@@ -56,6 +60,8 @@ const probes = [];
  *  @type {Array<{ file_id: string; entity_id: string; owner: string; filename: string }>} */
 const stored = [];
 let stallQueries = false;
+/** @type {'' | 'fail' | 'drop' | 'hang'} */
+let embedMode = '';
 /** @type {string[]} */
 const deleted = [];
 
@@ -69,7 +75,7 @@ function parseMultipart(req) {
     const bb = busboy({ headers: req.headers });
     /** @type {Record<string, string>} */
     const fields = {};
-    /** @type {Array<{ field: string; filename: string; bytes: number }>} */
+    /** @type {Array<{ field: string; filename: string; mimeType: string; bytes: number }>} */
     const files = [];
     bb.on('field', (name, value) => {
       fields[name] = value;
@@ -80,7 +86,7 @@ function parseMultipart(req) {
         bytes += chunk.length;
       });
       stream.on('end', () => {
-        files.push({ field: name, filename: info.filename, bytes });
+        files.push({ field: name, filename: info.filename, mimeType: info.mimeType || '', bytes });
       });
       stream.on('error', reject);
     });
@@ -122,10 +128,23 @@ async function handleEmbed(req, res) {
   embedded.push({
     file_id: fields.file_id || '',
     filename: files[0]?.filename || '',
+    mimeType: files[0]?.mimeType || '',
     entity_id: fields.entity_id || '',
     bytes: files[0]?.bytes ?? 0,
     auth: req.headers['authorization'] || '',
   });
+  if (embedMode === 'fail') {
+    const message = 'Failed to process/store the file data.';
+    sendJson(res, 200, { status: false, known_type: true, file_id: fields.file_id, message });
+    return;
+  }
+  if (embedMode === 'drop') {
+    req.socket.destroy();
+    return;
+  }
+  if (embedMode === 'hang') {
+    return;
+  }
   stored.push({
     file_id: fields.file_id || '',
     entity_id: fields.entity_id || '',
@@ -228,6 +247,12 @@ const server = http.createServer((req, res) => {
       return;
     }
 
+    if (pathname === '/__debug/embed' && req.method === 'POST') {
+      embedMode = (await readJson(req)).mode || '';
+      sendJson(res, 200, { ok: true, mode: embedMode });
+      return;
+    }
+
     if (pathname === '/__debug/store' && req.method === 'POST') {
       const { file_id = '', filename = '', entity_id = '', user_id = '' } = await readJson(req);
       stored.push({ file_id, entity_id, owner: entity_id || user_id, filename });
@@ -237,6 +262,7 @@ const server = http.createServer((req, res) => {
 
     if (pathname === '/__debug/reset' && req.method === 'POST') {
       stallQueries = false;
+      embedMode = '';
       embedded.length = 0;
       queries.length = 0;
       answers.length = 0;

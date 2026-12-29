@@ -81,6 +81,7 @@ export type FileConfig = {
   deletionRetryLimit?: number;
   vectorOwnershipTrackingStart?: string;
   vectorDeletionConcurrency?: number;
+  vectorUploadSettleHours?: number;
   endpoints: {
     [key: string]: EndpointFileConfig;
   };
@@ -112,6 +113,7 @@ export type FileConfig = {
   };
   text?: {
     supportedMimeTypes?: RegexLike[];
+    allowWindows1252Fallback?: boolean;
   };
   stt?: {
     supportedMimeTypes?: RegexLike[];
@@ -130,6 +132,7 @@ export type FileConfigInput = {
   deletionRetryLimit?: number;
   vectorOwnershipTrackingStart?: string;
   vectorDeletionConcurrency?: number;
+  vectorUploadSettleHours?: number;
   endpoints?: {
     [key: string]: EndpointFileConfig;
   };
@@ -156,6 +159,7 @@ export type FileConfigInput = {
   };
   text?: {
     supportedMimeTypes?: string[];
+    allowWindows1252Fallback?: boolean;
   };
   stt?: {
     supportedMimeTypes?: string[];
@@ -179,6 +183,15 @@ export type RunFileProvenance = {
   sourceFileId: string;
   publishedAt: string;
   inputFileIds: string[];
+};
+
+/** Provenance of an embedded MCP binary resource persisted for code execution. */
+export type MCPFileTransferMetadata = {
+  serverName: string;
+  toolName: string;
+  uri?: string;
+  sha256: string;
+  sandboxFilename?: string;
 };
 
 /** Shared wire bound, not a deployment setting. */
@@ -249,6 +262,9 @@ export type TFile = {
   metadata?: {
     runFile?: RunFileProvenance;
     codeOutput?: CodeOutputProvenance;
+    mcpFileTransfer?: MCPFileTransferMetadata;
+    /** `file_id` of the image this one is an area edit of. */
+    editedFrom?: string;
     fileIdentifier?: string;
     /**
      * Structured form of `fileIdentifier`. Persisted alongside the
@@ -299,6 +315,8 @@ export interface TFileWorkspaceImports {
 
 export type TFileUpload = TFile & {
   temp_file_id: string;
+  /** Safe translation key or notice returned when fallback text extraction fails or yields no readable text. */
+  warning?: string;
 };
 
 /**
@@ -423,6 +441,18 @@ export type TrashedFile = Pick<
 > & {
   trashedAt: string;
   purgeAfter: string;
+  /** Set once deleting for good has started: still running, or failed. Neither can be restored. */
+  deletion?: 'running' | 'failed';
+};
+
+/** Why an account was kept: some of its files could not be removed. */
+export type AccountFilesFailure = {
+  code: 'ACCOUNT_FILES_LOCKED' | 'ACCOUNT_FILES_NOT_DELETED' | 'ACCOUNT_FILES_BLOCKED';
+  /** All affected files; `filenames` lists only the first few. */
+  count: number;
+  filenames: string[];
+  /** Set when every file is locked by an upload that ends on its own. */
+  until?: string;
 };
 
 export type DeleteFilesResponse = {
@@ -430,6 +460,20 @@ export type DeleteFilesResponse = {
   result?: Record<string, unknown>;
   deletedFileIds?: string[];
   failedFileIds?: string[];
+  /** The failed files that an upload still holds. */
+  lockedFiles?: FileLock[];
+  /** The failed files this server is not set up to delete. An administrator has to act. */
+  blockedFileIds?: string[];
+};
+
+/** Why a file in Trash was not deleted, when only an administrator can change that. */
+export type TrashPurgeFailure = { code: 'FILE_CLEANUP_BLOCKED' };
+
+/** A file that is kept because an upload still holds it. */
+export type FileLock = {
+  file_id: string;
+  /** When it can be deleted at the latest. Without it, an admin may have to release the file. */
+  until?: string;
 };
 
 export type BatchFile = {
@@ -457,4 +501,4 @@ export type DeleteMutationOptions = {
   silent?: boolean;
 };
 
-export type FileTrashResult = { changed: string[]; failed: string[] };
+export type FileTrashResult = { changed: string[]; failed: string[]; lockedFiles?: FileLock[] };

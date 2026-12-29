@@ -1,9 +1,18 @@
 import { useId, useMemo, useRef, useState } from 'react';
 import { useAtom } from 'jotai';
+import { Bot } from 'lucide-react';
 import { isAxiosError } from 'axios';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  dataService,
+  isEphemeralAgentId,
+  MutationKeys,
+  PermissionBits,
+  QueryKeys,
+} from 'librechat-data-provider';
+import {
+  EmptyState,
   Button,
   fieldBase,
   Label,
@@ -12,13 +21,6 @@ import {
   Textarea,
   useLocalize,
 } from '@librechat/client';
-import {
-  dataService,
-  isEphemeralAgentId,
-  MutationKeys,
-  PermissionBits,
-  QueryKeys,
-} from 'librechat-data-provider';
 import type { HandoffProposal } from 'librechat-data-provider';
 import type { RefObject } from 'react';
 import { clearRefusedHandoff, handoffState, readHandoff } from './state';
@@ -196,6 +198,7 @@ export default function HandoffDialog({
             </Button>
           ) : (
             <Button
+              variant="submit"
               onClick={review ? submit : preview}
               disabled={
                 busy || storageError || (!review && (!selected || !input.trim() || !lineage))
@@ -273,7 +276,9 @@ export default function HandoffDialog({
             )}
             {!saved && !review && lineage && (
               <>
-                <Label htmlFor={`${id}-target`}>{localize('com_ui_handoff_target')}</Label>
+                <Label variant="field" htmlFor={`${id}-target`}>
+                  {localize('com_ui_handoff_target')}
+                </Label>
                 <select
                   className={fieldBase}
                   id={`${id}-target`}
@@ -292,12 +297,16 @@ export default function HandoffDialog({
                   <p role="status">{localize('com_ui_handoff_agents_loading')}</p>
                 )}
                 {!agents.isFetching && !agents.isError && !targets?.length && (
-                  <p role="status">{localize('com_ui_handoff_agents_empty')}</p>
+                  <div role="status">
+                    <EmptyState icon={Bot} title={localize('com_ui_handoff_agents_empty')} />
+                  </div>
                 )}
                 {agents.isError && (
                   <p role="alert">{localize('com_ui_handoff_agents_unavailable')}</p>
                 )}
-                <Label htmlFor={`${id}-input`}>{localize('com_ui_handoff_input')}</Label>
+                <Label variant="field" htmlFor={`${id}-input`}>
+                  {localize('com_ui_handoff_input')}
+                </Label>
                 <Textarea
                   id={`${id}-input`}
                   value={input}

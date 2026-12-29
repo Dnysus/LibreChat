@@ -19,9 +19,25 @@ import {
   applyResumeModelParameters,
   exemptAskUserQuestionFromApproval,
   isToolApprovalPauseCapable,
+  keepOnlyDenials,
   isToolDeniedByApprovalPolicy,
   isToolBlockedByApprovalPolicy,
 } from './policy';
+
+describe('keepOnlyDenials', () => {
+  it('asks for nothing and still denies what the policy denies', () => {
+    const policy = keepOnlyDenials({
+      enabled: true,
+      ask: ['*'],
+      allow: ['read_*'],
+      deny: ['sign_in_mcp_Vault'],
+    });
+    expect(isToolApprovalPauseCapable(policy)).toBe(false);
+    expect(isToolDeniedByApprovalPolicy(policy, 'sign_in_mcp_Vault')).toBe(true);
+    expect(isToolBlockedByApprovalPolicy(policy, 'sign_in_mcp_Notes')).toBe(false);
+    expect(keepOnlyDenials(undefined)).toBeUndefined();
+  });
+});
 
 describe('isToolApprovalPauseCapable', () => {
   it('recognizes the default ask fallback and explicit ask rules', () => {
@@ -600,6 +616,7 @@ describe('toClientPendingAction', () => {
         targets: [{ agentId: 'agent-1', targetHash: 'a'.repeat(64) }],
       },
       toolApprovalAliases: [{ name: 'shell', aliasName: 'legacy_shell' }],
+      heldCredits: 1500,
     });
 
     const clientSafe = toClientPendingAction(full);
@@ -611,6 +628,8 @@ describe('toClientPendingAction', () => {
     expect(clientSafe?.codeExecutionBinding).toBeUndefined();
     expect(clientSafe?.toolApprovalAliases).toBeUndefined();
     expect(clientSafe?.projectContextKey).toBeUndefined();
+    expect(clientSafe).not.toHaveProperty('heldCredits');
+    expect(full.heldCredits).toBe(1500);
     expect(clientSafe?.actionId).toBe(full.actionId);
     expect(clientSafe?.streamId).toBe('stream-1');
     expect(clientSafe?.payload).toBe(full.payload);
@@ -1025,8 +1044,9 @@ describe('pickResumeContext / applyResumeContext', () => {
       conversationId: 'c',
       codeApprovalMode: 'acceptEdits',
     };
-    applyResumeContext(restored, { endpoint: 'agents', codeApprovalMode: 'ask' });
-    expect(restored.codeApprovalMode).toBe('ask');
+    const paused = { endpoint: 'agents', codeApprovalMode: 'ask', codeApprovalModeSentAt: 5 };
+    applyResumeContext(restored, pickResumeContext(paused));
+    expect(restored).toMatchObject({ codeApprovalMode: 'ask', codeApprovalModeSentAt: 5 });
 
     const injected: Record<string, unknown> = {
       conversationId: 'c',
@@ -1350,4 +1370,27 @@ test.each([
   expect(isToolBlockedByApprovalPolicy(policy, 'query_mcp_db')).toBe(result.decision === 'deny');
   if (result.decision === 'deny')
     expect(isToolApprovalPauseCapable(policy, true, ['query_mcp_db'])).toBe(false);
+});
+
+describe('healToolApprovalPolicy for the two names of an action', () => {
+  const older = 'getStock_action_aHR0cHM6Ly';
+  const present = 'getStock_action_YXBpLmV4YW';
+  it.each([
+    ['older', older, present],
+    ['present', present, older],
+  ])(
+    'shares deny and ask, never allow, with a tool listed by its %s name',
+    (_kind, name, other) => {
+      const rules = { deny: [other], ask: [other], allow: [other] };
+      const healed = healToolApprovalPolicy({ enabled: true, ...rules }, [
+        { name, aliasName: other, present },
+      ]);
+      expect(healed).toEqual({
+        enabled: true,
+        deny: [other, name],
+        ask: [other, name],
+        allow: [other],
+      });
+    },
+  );
 });

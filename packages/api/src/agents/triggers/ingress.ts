@@ -14,6 +14,8 @@ import type { AgentTriggerService } from './service';
 import { AgentTriggerServiceUnavailableError, publicReceiptStatus } from './service';
 import { AgentTriggerEnvelopeError, createAgentTriggerEnvelope } from './envelope';
 import { AgentTriggerDeliveryError } from './delivery';
+import { hasResolvedEventBinding } from './bindings';
+import { AgentTriggerQueueFullError } from './wait';
 
 const IDEMPOTENCY_HEADER = 'idempotency-key';
 const MAX_IDEMPOTENCY_KEY_LENGTH = 256;
@@ -30,7 +32,6 @@ interface AgentTriggerIngressRequest extends Request {
   apiKeyId?: { toString(): string } | string;
   requestId?: string;
   user?: AgentTriggerIngressUser;
-  _agentEventBindingResolved?: boolean;
 }
 
 interface AgentTriggerIngressBody {
@@ -49,6 +50,9 @@ export interface AgentTriggerIngressDependencies {
   now?: () => number;
   createRequestId?: () => string;
 }
+
+/** When a caller turned away for a full line may try again: a place in it rarely frees sooner. */
+const QUEUE_FULL_RETRY_SECONDS = 60;
 
 class AgentTriggerIngressError extends TypeError {
   constructor(message: string) {
@@ -216,6 +220,11 @@ function handleIngressError(res: Response, error: unknown): void {
     sendError(res, 409, 'idempotency_conflict', error.message);
     return;
   }
+  if (error instanceof AgentTriggerQueueFullError) {
+    res.setHeader('Retry-After', String(QUEUE_FULL_RETRY_SECONDS));
+    sendError(res, 429, 'queue_full', error.message);
+    return;
+  }
   if (error instanceof AgentTriggerServiceUnavailableError) {
     sendError(res, 503, 'trigger_delivery_unavailable', error.message);
     return;
@@ -257,7 +266,7 @@ export function createAgentTriggerIngressHandlers(deps: AgentTriggerIngressDepen
         input: body.input as string,
         ...(body.expectedAction != null && { expectedAction: body.expectedAction }),
       };
-      if (body.mode === 'continue' && req._agentEventBindingResolved !== true) {
+      if (body.mode === 'continue' && !hasResolvedEventBinding(req)) {
         throw new AgentTriggerIngressError(
           'Continue events require an authenticated agent-event binding',
         );

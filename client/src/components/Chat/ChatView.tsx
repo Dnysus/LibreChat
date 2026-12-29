@@ -4,10 +4,13 @@ import { useRecoilValue } from 'recoil';
 import { useForm } from 'react-hook-form';
 import { Constants } from 'librechat-data-provider';
 import { useParams, useSearchParams } from 'react-router-dom';
-import { ChatScreen, QueuedTurnPortalProvider } from '@librechat/chat/components';
+import { HeldSend, ChatScreen, QueuedTurnPortalProvider } from '@librechat/chat/components';
 import {
   submissionByIndex,
+  useBranchRecall,
   ChatSessionProvider,
+  LiveAskPausesContext,
+  useDrawnAskPauses,
   useScrollbarGutterSeed,
   useChatSessionMessages,
   ComposerRestoreProvider,
@@ -21,6 +24,7 @@ import { ComposerPreferencesContext } from '~/Providers/ComposerPreferencesConte
 import Footer, { useLandingFooter, useConfiguredFooter } from './Footer';
 import { FIXED_RUN_PARAM } from '~/components/Automations/fixed/route';
 import { ConversationFilesProvider } from '~/Providers/MediaContext';
+import useHandsFreeSetting from '~/hooks/Input/useHandsFreeSetting';
 import FixedRunReview from '~/components/Automations/fixed/Review';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import ApprovalProvider from './Messages/Content/ApprovalContext';
@@ -29,7 +33,9 @@ import ConversationStarters from './Input/ConversationStarters';
 import ProjectBadge from '~/components/Projects/ProjectBadge';
 import { OwnerTextProvider } from './Messages/PrivateText';
 import { TargetContext } from '~/Providers/TargetContext';
+import useScheduledAnswer from '~/hooks/Chat/scheduled';
 import PlaygroundHost from './Playground/Host';
+import { branchMemory } from '~/utils/branch';
 import useTarget from '~/hooks/Chat/target';
 import { useAddedResponse } from '~/hooks';
 import Presentation from './Presentation';
@@ -71,6 +77,15 @@ function warmMessages() {
   preloadMessages().catch(() => undefined);
 }
 
+/** On its own, so that what it reads does not draw the pane again. */
+const ScheduledAnswer = memo(function ScheduledAnswer({
+  conversationId,
+  isSubmitting,
+}: Pick<ChatViewScreenProps, 'conversationId' | 'isSubmitting'>) {
+  useScheduledAnswer(conversationId, isSubmitting);
+  return null;
+});
+
 type ChatViewScreenProps = Required<Pick<ChatViewProps, 'index' | 'routePending'>> &
   Pick<ChatViewProps, 'project'> & {
     conversationId?: string;
@@ -105,60 +120,72 @@ function ChatViewScreen({
   configuredFooter,
   submission,
 }: ChatViewScreenProps) {
-  const { messages, isLoading } = useChatSessionMessages(conversationId, index);
+  const { messages, isLoading, isFetching } = useChatSessionMessages(conversationId, index);
+  const pauses = useDrawnAskPauses(messages);
+  useBranchRecall({
+    conversationId,
+    messages,
+    fileMap,
+    isFetching,
+    isSubmitting,
+    memory: branchMemory,
+  });
   return (
-    <ChatScreen
-      index={index}
-      conversationId={conversationId}
-      messages={messages}
-      fileMap={fileMap}
-      isLoading={isLoading}
-      project={project}
-      landingFooter={landingFooter}
-      configuredFooter={configuredFooter}
-      renderHeader={({ parentConversationId, readOnly }) => (
-        <Header parentConversationId={parentConversationId} readOnly={readOnly} />
-      )}
-      renderBadge={(projectId) => <ProjectBadge projectId={projectId} />}
-      renderMessages={renderMessages}
-      landing={<Landing centerFormOnLanding={centerFormOnLanding} />}
-      renderColumn={(column, { isLanding }) => (
-        <OwnerTextProvider
-          messages={messages}
-          conversationId={conversationId}
-          isSubmitting={isSubmitting}
-        >
-          {/* The welcome screen only, behind its column: a theme's backdrop covers the
-              greeting and the composer together and goes with them on the first message. It
-              paints nothing unless the theme asks and the build registers one. */}
-          {isLanding && <WelcomeBackdrop />}
-          <ConversationFilesProvider messages={messages}>{column}</ConversationFilesProvider>
-        </OwnerTextProvider>
-      )}
-      starters={<ConversationStarters />}
-      renderComposer={({ isLanding, footerBelow, project: composerProject, placeholder }) => (
-        /* Typing a first message is the cue that the list is next. */
-        <div className="contents" onFocusCapture={warmMessages}>
-          {!isLanding && <Watching conversationId={conversationId} isSubmitting={isSubmitting} />}
-          <ChatForm
-            index={index}
-            routePending={routePending}
-            placeholder={placeholder}
-            project={composerProject}
-            isLandingPage={isLanding}
-            enterToSend={enterToSend}
-            autoSendText={autoSendText}
-            speechSettingsInitialized={speechSettingsInitialized}
-            footerBelow={footerBelow}
-            centerFormOnLanding={centerFormOnLanding}
-          />
-        </div>
-      )}
-      renderFooter={renderFooter}
-      renderMascot={(bandRef, landing) => (
-        <Lia bandRef={bandRef} landing={landing} submission={submission} />
-      )}
-    />
+    <LiveAskPausesContext.Provider value={pauses}>
+      <ChatScreen
+        index={index}
+        conversationId={conversationId}
+        messages={messages}
+        fileMap={fileMap}
+        isLoading={isLoading}
+        project={project}
+        landingFooter={landingFooter}
+        configuredFooter={configuredFooter}
+        renderHeader={({ parentConversationId, readOnly }) => (
+          <Header parentConversationId={parentConversationId} readOnly={readOnly} />
+        )}
+        renderBadge={(projectId) => <ProjectBadge projectId={projectId} />}
+        renderMessages={renderMessages}
+        landing={<Landing centerFormOnLanding={centerFormOnLanding} />}
+        renderColumn={(column, { isLanding }) => (
+          <OwnerTextProvider
+            messages={messages}
+            conversationId={conversationId}
+            isSubmitting={isSubmitting}
+          >
+            {/* The welcome screen only, behind its column: a theme's backdrop covers the
+                greeting and the composer together and goes with them on the first message. It
+                paints nothing unless the theme asks and the build registers one. */}
+            {isLanding && <WelcomeBackdrop />}
+            <ConversationFilesProvider messages={messages}>{column}</ConversationFilesProvider>
+          </OwnerTextProvider>
+        )}
+        starters={<ConversationStarters />}
+        renderComposer={({ isLanding, footerBelow, project: composerProject, placeholder }) => (
+          /* Typing a first message is the cue that the list is next. */
+          <div className="contents" onFocusCapture={warmMessages}>
+            {!isLanding && <Watching conversationId={conversationId} isSubmitting={isSubmitting} />}
+            {isLanding && <HeldSend conversationId={conversationId} index={index} />}
+            <ChatForm
+              index={index}
+              routePending={routePending}
+              placeholder={placeholder}
+              project={composerProject}
+              isLandingPage={isLanding}
+              enterToSend={enterToSend}
+              autoSendText={autoSendText}
+              speechSettingsInitialized={speechSettingsInitialized}
+              footerBelow={footerBelow}
+              centerFormOnLanding={centerFormOnLanding}
+            />
+          </div>
+        )}
+        renderFooter={renderFooter}
+        renderMascot={(bandRef, landing) => (
+          <Lia bandRef={bandRef} landing={landing} submission={submission} />
+        )}
+      />
+    </LiveAskPausesContext.Provider>
   );
 }
 
@@ -180,6 +207,8 @@ function ChatViewPane({
   const speechToText = useRecoilValue(store.speechToText);
   const textToSpeech = useRecoilValue(store.textToSpeech);
   const automaticPlayback = useRecoilValue(store.automaticPlayback);
+  const { enabled, missing } = useHandsFreeSetting();
+  const handsFree = enabled && missing.length === 0;
   const maximizeChatSpace = useRecoilValue(store.maximizeChatSpace);
   const slashCommand = useRecoilValue(store.slashCommand);
   const atCommand = useRecoilValue(store.atCommand);
@@ -218,6 +247,7 @@ function ChatViewPane({
       speechToText,
       textToSpeech,
       automaticPlayback,
+      handsFree,
       maximizeChatSpace,
       slashCommand,
       atCommand,
@@ -230,6 +260,7 @@ function ChatViewPane({
       speechToText,
       textToSpeech,
       automaticPlayback,
+      handsFree,
       maximizeChatSpace,
       slashCommand,
       atCommand,
@@ -276,6 +307,10 @@ function ChatViewPane({
                   <ApprovalProvider pendingAction={pendingAction}>
                     <ComposerPreferencesContext.Provider value={composerPreferences}>
                       <Presentation routePending={routePending}>
+                        <ScheduledAnswer
+                          conversationId={conversationId}
+                          isSubmitting={chat.isSubmitting}
+                        />
                         <TraceSurface conversationId={conversationId}>
                           <ChatViewScreen
                             index={index}

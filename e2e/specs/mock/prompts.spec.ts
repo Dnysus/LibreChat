@@ -117,12 +117,12 @@ async function openPromptsPanel(page: Page) {
 }
 
 async function ensureAutoSendPrompts(page: Page) {
-  const autoSend = page.getByRole('button', { name: 'Send prompts immediately when selected' });
+  const autoSend = page.getByRole('switch', { name: 'Auto-send' });
   await expect(autoSend).toBeVisible();
-  if ((await autoSend.getAttribute('aria-pressed')) !== 'true') {
+  if ((await autoSend.getAttribute('aria-checked')) !== 'true') {
     await autoSend.click();
   }
-  await expect(autoSend).toHaveAttribute('aria-pressed', 'true');
+  await expect(autoSend).toHaveAttribute('aria-checked', 'true');
 }
 
 test.describe('prompt manager', () => {
@@ -138,7 +138,7 @@ test.describe('prompt manager', () => {
       await page.goto(NEW_CHAT_PATH, { timeout: 10000 });
       await openPromptsPanel(page);
 
-      await page.getByRole('button', { name: 'Create Prompt' }).click();
+      await page.getByRole('button', { name: 'New prompt' }).click();
 
       /** Prompts are created from a dialog rather than a dedicated page */
       const createDialog = page.getByRole('dialog');

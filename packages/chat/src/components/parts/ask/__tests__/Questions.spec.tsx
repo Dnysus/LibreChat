@@ -3,6 +3,8 @@
  */
 import React from 'react';
 import { getDefaultStore } from 'jotai';
+import userEvent from '@testing-library/user-event';
+import { A2AQuestions } from 'librechat-data-provider';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import type { Agents } from 'librechat-data-provider';
 import type { AskAnswerStatus } from '../../../../react/parts/ask';
@@ -70,6 +72,35 @@ const optionBatch: Agents.AskUserQuestionBatchItem[] = [
 
 /** Only the active step renders. */
 const isShown = (text: string) => screen.queryByText(text) != null;
+
+describe('the card of a remote agent', () => {
+  it('has our words in the language of the user, and the agent\u2019s own as they are', () => {
+    renderBatch('a2a-approval', [
+      {
+        id: A2AQuestions.APPROVAL,
+        header: 'raw',
+        question: 'refund (travel.example.com)',
+        options: [
+          { label: 'raw yes', value: 'approve' },
+          { label: 'raw no', value: 'reject' },
+        ],
+      },
+    ]);
+    expect(isShown('The agent needs approval to run a tool')).toBe(true);
+    expect(isShown('refund (travel.example.com)')).toBe(true);
+    expect(screen.getByRole('button', { name: /Approve/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Reject/ })).toBeInTheDocument();
+    expect(screen.queryByText(/raw/)).not.toBeInTheDocument();
+  });
+
+  it('leaves any other question alone', () => {
+    renderBatch('a2a-other', [
+      { id: 'constructor', header: 'Raw', question: 'Q', options: [{ label: 'A', value: 'done' }] },
+    ]);
+    expect(isShown('Raw')).toBe(true);
+    expect(screen.getByRole('button', { name: /A/ })).toBeInTheDocument();
+  });
+});
 
 describe('AskUserQuestions', () => {
   beforeEach(() => {
@@ -261,6 +292,22 @@ describe('AskUserQuestions', () => {
     );
   });
 
+  test('an answer written on two lines with Shift+Enter is sent with both', async () => {
+    const user = userEvent.setup();
+    renderBatch('ask-two-lines', [{ id: 'notes', question: 'Anything else?' }]);
+
+    await user.type(
+      screen.getByRole('textbox', { name: /Anything else/ }),
+      'First line{Shift>}{Enter}{/Shift}Second line{Enter}',
+    );
+
+    expect(mockSubmitAskAnswer).toHaveBeenCalledWith(
+      'ask-two-lines',
+      { notes: 'First line\nSecond line' },
+      expect.anything(),
+    );
+  });
+
   test('Enter that confirms an IME composition neither advances nor submits', () => {
     renderBatch('ask-ime');
     const first = screen.getByRole('textbox', { name: /Where should this run/ });
@@ -278,7 +325,18 @@ describe('AskUserQuestions', () => {
     fireEvent.keyDown(first, { key: 'Enter' });
 
     expect(isShown('Which time window?')).toBe(true);
-    expect(screen.getByRole('textbox', { name: /Which time window/ })).toHaveFocus();
+    const next = screen.getByRole<HTMLTextAreaElement>('textbox', { name: /Which time window/ });
+    expect(next).toHaveFocus();
+
+    /* A step that already has text takes the caret after it, so typing carries on. */
+    fireEvent.change(next, { target: { value: 'Today' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.keyDown(screen.getByRole('textbox', { name: /Where should this run/ }), {
+      key: 'Enter',
+    });
+    const again = screen.getByRole<HTMLTextAreaElement>('textbox', { name: /Which time window/ });
+    expect(again).toHaveFocus();
+    expect(again.selectionStart).toBe('Today'.length);
   });
 
   test('Ctrl/Cmd+Enter confirm like Enter; Shift+Enter never does', () => {
@@ -298,7 +356,7 @@ describe('AskUserQuestions', () => {
     expect(mockSubmitAskAnswer).toHaveBeenCalledTimes(1);
   });
 
-  test('modified or repeated Enter in an answer field keeps the enclosing form from submitting', () => {
+  test('Alt+Enter and a held Enter neither confirm nor reach the enclosing form', () => {
     const onSubmit = jest.fn((event: React.FormEvent) => event.preventDefault());
     render(
       <form onSubmit={onSubmit}>
@@ -312,8 +370,8 @@ describe('AskUserQuestions', () => {
     const first = screen.getByRole('textbox', { name: /Where should this run/ });
     fireEvent.change(first, { target: { value: 'Locally' } });
 
-    for (const init of [{ shiftKey: true }, { altKey: true }, { repeat: true }]) {
-      /* fireEvent returns false when the default (implicit submit) was prevented. */
+    for (const init of [{ altKey: true }, { repeat: true }]) {
+      /* fireEvent returns false when the default (a new line, or implicit submit) was prevented. */
       expect(fireEvent.keyDown(first, { key: 'Enter', ...init })).toBe(false);
     }
     expect(isShown('Where should this run?')).toBe(true);
@@ -696,6 +754,16 @@ describe('AskUserQuestions', () => {
       />,
     );
     expect(screen.getByRole('button', { name: 'Back' })).toBeDisabled();
+  });
+
+  test.each<[AskAnswerStatus, string]>([
+    ['error', "Your answer couldn't be sent. Try again."],
+    ['balance', 'You do not have enough balance left for this request.'],
+  ])('says why an answer failed (%s) and stays answerable', (status, text) => {
+    act(() => setStatus(`ask-failed-${status}`, status));
+    renderBatch(`ask-failed-${status}`);
+    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Skip' })).toBeEnabled();
   });
 
   test('skips the whole batch from any step', () => {

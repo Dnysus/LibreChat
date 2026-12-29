@@ -10,6 +10,7 @@ import {
   Tools,
   MCP_APP_MIME_TYPE,
 } from 'librechat-data-provider';
+import type { ToolRating } from 'librechat-data-provider';
 import type { AppConfig, IMessage } from '..';
 import {
   createMessageMethods,
@@ -18,12 +19,15 @@ import {
   SUBAGENT_TRANSCRIPT_PAGE_LIMIT,
   SUBAGENT_TRANSCRIPT_SOURCE_BYTE_LIMIT,
 } from './message';
+import { thinkReplayHash, MAX_PROVIDER_ITEMS_CHARS } from '~/utils/providerItems';
 import { tenantStorage, runAsSystem } from '~/config/tenantContext';
+import { createChatPublicationMethods } from './chatPublication';
 import { MAX_MCP_APP_MESSAGE_BSON_BYTES } from './appSnapshots';
 import { createConversationRetention } from './retention';
 import { historyLeaseKey } from '~/utils/lease';
 import { createShareMethods } from './share';
 import { createModels } from '../models';
+import { createMethods } from './index';
 import logger from '~/config/winston';
 
 const waitForTimestampTick = () => new Promise((resolve) => setTimeout(resolve, 2));
@@ -49,6 +53,7 @@ let updateMessage: ReturnType<typeof createMessageMethods>['updateMessage'];
 let updateToolCallResult: ReturnType<typeof createMessageMethods>['updateToolCallResult'];
 let deleteMessages: ReturnType<typeof createMessageMethods>['deleteMessages'];
 let bulkSaveMessages: ReturnType<typeof createMessageMethods>['bulkSaveMessages'];
+let setMessageContextAnchor: ReturnType<typeof createMessageMethods>['setMessageContextAnchor'];
 let claimSubagentTaskResult: ReturnType<typeof createMessageMethods>['claimSubagentTaskResult'];
 let recordSubagentTaskControlReceipt: ReturnType<
   typeof createMessageMethods
@@ -97,6 +102,7 @@ beforeAll(async () => {
   updateToolCallResult = methods.updateToolCallResult;
   deleteMessages = methods.deleteMessages;
   bulkSaveMessages = methods.bulkSaveMessages;
+  setMessageContextAnchor = methods.setMessageContextAnchor;
   claimSubagentTaskResult = methods.claimSubagentTaskResult;
   recordSubagentTaskControlReceipt = methods.recordSubagentTaskControlReceipt;
   getSubagentTaskControlReceipt = methods.getSubagentTaskControlReceipt;
@@ -105,7 +111,7 @@ beforeAll(async () => {
   claimBackgroundToolResults = methods.claimBackgroundToolResults;
   releaseBackgroundToolResultClaims = methods.releaseBackgroundToolResultClaims;
 
-  await mongoose.connect(mongoUri);
+  await mongoose.connect(mongoUri, { autoIndex: false, autoCreate: false });
   await Message.createIndexes();
 });
 
@@ -115,6 +121,70 @@ afterAll(async () => {
 });
 
 const NO_PARENT: string = Constants.NO_PARENT;
+
+describe('appendPausedMessageError', () => {
+  const reason = 'Approval expired before a decision was made';
+  const user = 'paused-user';
+
+  const paused = async (extra: Record<string, unknown> = {}) => {
+    const messageId = uuidv4();
+    const conversationId = uuidv4();
+    await saveMessage(
+      { userId: user },
+      {
+        messageId,
+        conversationId,
+        isCreatedByUser: false,
+        unfinished: true,
+        content: [{ type: 'tool_call', tool_call: { id: 'ask-1', name: 'ask_user_question' } }],
+        ...extra,
+      },
+    );
+    return { user, conversationId, messageId, error: reason, endedAt: new Date(Date.now() + 1000) };
+  };
+  const types = async (messageId: string) => {
+    const stored = await Message.findOne({ messageId }).lean<IMessage>();
+    return (stored?.content as Array<{ type: string }>).map((part) => part.type);
+  };
+
+  it('adds the reason once however many servers save it at the same moment', async () => {
+    const append = createMessageMethods(mongoose).appendPausedMessageError;
+    const input = await paused();
+
+    const added = await Promise.all([append(input), append(input), append(input)]);
+
+    expect(added.filter(Boolean)).toHaveLength(1);
+    expect(await types(input.messageId)).toEqual(['tool_call', 'error']);
+    await expect(append(input)).resolves.toBe(false);
+  });
+
+  it('saves it again for a later pause on a reply an edited rerun carried the first into', async () => {
+    const append = createMessageMethods(mongoose).appendPausedMessageError;
+    const input = await paused({
+      content: [
+        { type: 'error', error: reason },
+        { type: 'tool_call', tool_call: { id: 'ask-2', name: 'ask_user_question' } },
+      ],
+    });
+
+    const added = await Promise.all([append(input), append(input)]);
+
+    expect(added.filter(Boolean)).toHaveLength(1);
+    expect(await types(input.messageId)).toEqual(['error', 'tool_call', 'error']);
+  });
+
+  it('leaves a finished reply, a rewritten one and another user reply as they are', async () => {
+    const append = createMessageMethods(mongoose).appendPausedMessageError;
+    const finished = await paused({ unfinished: false });
+    const rewritten = { ...(await paused()), endedAt: new Date(Date.now() - 60_000) };
+    const foreign = { ...(await paused()), user: 'someone-else' };
+
+    for (const input of [finished, rewritten, foreign]) {
+      await expect(append(input)).resolves.toBe(false);
+      expect(await types(input.messageId)).toEqual(['tool_call']);
+    }
+  });
+});
 
 describe('Message Operations', () => {
   it('admits only one concurrent artifact edit and returns its revision @scenario:atomic', async () => {
@@ -139,6 +209,22 @@ describe('Message Operations', () => {
     );
     expect(stored.artifactRevisions).toEqual({ 0: 1 });
     expect(stored.text).toBe(saves.find(Boolean)?.text);
+  });
+
+  it('keeps the selected image area of a user message', async () => {
+    const imageEdit = {
+      file_id: 'source',
+      shapes: [{ type: 'rect' as const, x: 0, y: 0, width: 0.5, height: 0.5 }],
+    };
+    const params = { messageId: uuidv4(), conversationId: uuidv4(), text: 'A', imageEdit };
+    await saveMessage({ userId: 'writer' }, params);
+
+    const [stored] = await getMessages(
+      { user: 'writer', messageId: params.messageId },
+      CLIENT_MESSAGE_SELECT,
+    );
+
+    expect(stored.imageEdit).toEqual(imageEdit);
   });
 
   it('constructs message methods before the host registers models', () => {
@@ -845,6 +931,32 @@ describe('Message Operations', () => {
     };
   });
 
+  it('records terminal response failures and clears the flag when a tool call recovers', async () => {
+    const failure = { type: 'tool_call', tool_call: { output: 'Error processing tool: timeout' } };
+    const persist = (content: unknown[]) =>
+      saveMessage(mockCtx, { ...mockMessageData, isCreatedByUser: false, content });
+    expect((await persist([failure]))?.error).toBe(true);
+    expect((await persist([failure, { type: 'text', text: 'Recovered' }]))?.error).toBe(false);
+    expect((await persist([{ type: 'error', error: 'Generation failed' }]))?.error).toBe(true);
+    expect((await saveMessage(mockCtx, { ...mockMessageData, tokenCount: 1 }))?.error).toBe(true);
+  });
+
+  it('records no failure for a note of a remote agent, or for what its last step returned', async () => {
+    const revised = { type: 'error', error: JSON.stringify({ type: 'a2a_answer_revised' }) };
+    const step = {
+      type: 'tool_call',
+      tool_call: { name: 'a2a_step', output: 'Error processing tool: timeout' },
+    };
+    for (const content of [[{ type: 'text', text: 'Done.' }, revised], [step]]) {
+      const saved = await saveMessage(mockCtx, {
+        ...mockMessageData,
+        isCreatedByUser: false,
+        content,
+      });
+      expect(saved?.error).toBe(false);
+    }
+  });
+
   describe('stopped compaction response', () => {
     it.each(['before write', 'after write', 'never'])(
       'saves a response only with its anchor when deletion occurs %s @scenario:abort-anchor',
@@ -1114,12 +1226,18 @@ describe('Message Operations', () => {
           createdAt,
           attachments: [appAttachment(0, 100_000)] as unknown as IMessage['attachments'],
         },
+        { ...mockMessageData, messageId: 'last', createdAt },
       ];
+      await methods.bulkSaveMessages([messages[0]], true);
       const created = await methods.bulkSaveMessages(messages, true);
-      expect(created).toMatchObject({ upsertedCount: 2, modifiedCount: 0 });
+      expect(created).toMatchObject({ upsertedCount: 2, modifiedCount: 1 });
+      const [row, last] = await Promise.all([
+        Message.findOne({ messageId: 'app' }).lean(),
+        Message.findOne({ messageId: 'last' }).lean(),
+      ]);
+      expect(created).toHaveProperty('upsertedIds', { 1: row?._id, 2: last?._id });
       const modified = await methods.bulkSaveMessages(messages, true);
-      expect(modified).toMatchObject({ upsertedCount: 0, modifiedCount: 2, matchedCount: 2 });
-      const row = await Message.findOne({ messageId: 'app' }).lean();
+      expect(modified).toMatchObject({ upsertedCount: 0, modifiedCount: 3, matchedCount: 3 });
       expect(row?.createdAt).toEqual(createdAt);
       expect(mongoose.mongo.BSON.calculateObjectSize(row!)).toBeLessThanOrEqual(80_000);
     });
@@ -1159,6 +1277,121 @@ describe('Message Operations', () => {
   });
 
   describe('saveMessage', () => {
+    describe('context updates and anchors', () => {
+      const updates = [
+        { key: 'artifacts', value: 'default' },
+        { key: 'project', value: null },
+      ];
+      const anchor = [{ key: 'memory', value: 'Likes tea.' }];
+      const readStored = async (messageId = 'msg123') =>
+        Message.findOne({ messageId }).select('+contextUpdates +contextAnchor').lean();
+
+      it('stores the entries passed as metadata on a user message, out of ordinary reads', async () => {
+        await saveMessage(
+          mockCtx,
+          { ...mockMessageData, isCreatedByUser: true },
+          { contextUpdates: updates },
+        );
+        expect((await readStored())?.contextUpdates).toEqual(updates);
+        expect(await Message.findOne({ messageId: 'msg123' }).lean()).not.toHaveProperty(
+          'contextUpdates',
+        );
+        const [plain] = await getMessages({ messageId: 'msg123' });
+        expect(plain).not.toHaveProperty('contextUpdates');
+        const [client] = await getMessages({ messageId: 'msg123' }, CLIENT_MESSAGE_SELECT);
+        expect(client).not.toHaveProperty('contextUpdates');
+        const [history] = await getMessages(
+          { messageId: 'msg123' },
+          '+contextUpdates +contextAnchor',
+        );
+        expect(history.contextUpdates).toEqual(updates);
+        /** The regenerate read names the hidden field in an inclusive projection. */
+        const [regenerated] = await getMessages(
+          { messageId: 'msg123' },
+          'messageId isCreatedByUser createdAt contextUpdates',
+        );
+        expect(regenerated.contextUpdates).toEqual(updates);
+        expect(regenerated).not.toHaveProperty('text');
+      });
+
+      it('ignores entries and anchors submitted as message fields', async () => {
+        const forged = { contextUpdates: updates, contextAnchor: anchor };
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          isCreatedByUser: true,
+          ...forged,
+        } as never);
+        await updateMessage('user123', { messageId: 'msg123', ...forged });
+        await bulkSaveMessages([{ ...mockMessageData, messageId: 'bulk-1', ...forged }]);
+        for (const messageId of ['msg123', 'bulk-1']) {
+          const stored = await readStored(messageId);
+          expect(stored).toBeTruthy();
+          expect(stored).not.toHaveProperty('contextUpdates');
+          expect(stored).not.toHaveProperty('contextAnchor');
+        }
+      });
+
+      it('ignores dotted paths under contextUpdates and contextAnchor on saves, updates and imports', async () => {
+        await saveMessage(
+          mockCtx,
+          { ...mockMessageData, isCreatedByUser: true },
+          { contextUpdates: updates },
+        );
+        await setMessageContextAnchor({ user: 'user123', messageId: 'msg123', anchor });
+
+        const dotted = {
+          'contextUpdates.0.value': 'forged',
+          'contextAnchor.0.value': 'forged',
+        };
+        await saveMessage(mockCtx, {
+          ...mockMessageData,
+          isCreatedByUser: true,
+          ...dotted,
+        } as never);
+        await updateMessage('user123', { messageId: 'msg123', ...dotted });
+        await bulkSaveMessages([
+          { ...mockMessageData, messageId: 'bulk-dotted', ...dotted } as never,
+        ]);
+
+        const stored = await readStored('msg123');
+        expect(stored?.contextUpdates).toEqual(updates);
+        expect(stored?.contextAnchor).toEqual(anchor);
+        const imported = await readStored('bulk-dotted');
+        expect(imported).toBeTruthy();
+        expect(imported).not.toHaveProperty('contextUpdates');
+        expect(imported).not.toHaveProperty('contextAnchor');
+      });
+
+      it("stores a segment anchor once, on the owner's message only", async () => {
+        await saveMessage(mockCtx, { ...mockMessageData, isCreatedByUser: false });
+        await expect(
+          setMessageContextAnchor({ user: 'someone-else', messageId: 'msg123', anchor }),
+        ).resolves.toBe(false);
+        await expect(
+          setMessageContextAnchor({ user: 'user123', messageId: 'missing', anchor }),
+        ).resolves.toBe(false);
+        await expect(
+          setMessageContextAnchor({ user: 'user123', messageId: 'msg123', anchor }),
+        ).resolves.toBe(true);
+        await expect(
+          setMessageContextAnchor({
+            user: 'user123',
+            messageId: 'msg123',
+            anchor: [{ key: 'memory', value: 'Likes coffee.' }],
+          }),
+        ).resolves.toBe(true);
+        expect((await readStored())?.contextAnchor).toEqual(anchor);
+        const [plain] = await getMessages({ messageId: 'msg123' });
+        expect(plain).not.toHaveProperty('contextAnchor');
+        const [pinned] = await getMessages({ messageId: 'msg123' }, 'messageId contextAnchor');
+        expect(pinned).toEqual({
+          _id: expect.anything(),
+          messageId: 'msg123',
+          contextAnchor: anchor,
+        });
+      });
+    });
+
     describe('createdAtOnInsert', () => {
       const turnStartedAt = new Date('2026-01-02T03:04:05.678Z');
 
@@ -1195,6 +1428,103 @@ describe('Message Operations', () => {
         );
         const stored = await Message.findOne({ messageId: 'msg123' }).lean();
         expect(stored?.createdAt).toEqual(turnStartedAt);
+      });
+
+      it('orders materialized Chat input and reply after existing history in both readers', async () => {
+        const scope = { user: mockCtx.userId, conversationId: uuidv4() };
+        await mongoose.models.Conversation.create({ ...scope, endpoint: 'agents' });
+        const inputTime = new Date(Date.now() - 1000);
+        await saveMessage(
+          mockCtx,
+          { ...scope, messageId: 'old' },
+          {
+            createdAtOnInsert: new Date(0),
+          },
+        );
+        const publication = await createChatPublicationMethods(mongoose).reserveChatPublication(
+          scope.user,
+          scope.conversationId,
+          true,
+          1,
+        );
+        const [inputRow, replyRow] = publication!.messageRefs;
+        const input = await saveMessage(
+          mockCtx,
+          { ...scope, messageId: 'input', isCreatedByUser: true },
+          {
+            insertOnly: true,
+            chatPublicationRow: inputRow,
+            createdAtOnInsert: inputTime,
+          },
+        );
+        const reply = await saveMessage(
+          mockCtx,
+          {
+            ...scope,
+            messageId: 'reply',
+            parentMessageId: 'input',
+            isCreatedByUser: false,
+          },
+          { insertOnly: true, chatPublicationRow: replyRow },
+        );
+        expect(String(input?._id)).toBe(inputRow);
+        expect(String(reply?._id)).toBe(replyRow);
+        expect((await getMessages(scope)).map((row) => row.messageId)).toEqual([
+          'old',
+          'input',
+          'reply',
+        ]);
+        expect(input?.createdAt).toEqual(inputTime);
+        expect(reply?.createdAt?.getTime()).toBeGreaterThan(inputTime.getTime());
+        const { getMessagesByCursor } = createMessageMethods(mongoose);
+        const page = await getMessagesByCursor(scope, { limit: 2 });
+        expect(page.messages.map((row) => row.messageId)).toEqual(['reply', 'input']);
+        const rest = await getMessagesByCursor(scope, { limit: 2, cursor: page.nextCursor });
+        expect(rest.messages).toMatchObject([{ messageId: 'old', createdAt: new Date(0) }]);
+      });
+
+      it('keeps a consumed Chat reservation and its creation time immutable on retry', async () => {
+        const scope = { user: mockCtx.userId, conversationId: uuidv4() };
+        const publications = createChatPublicationMethods(mongoose);
+        const publication = await publications.reserveChatPublication(
+          scope.user,
+          scope.conversationId,
+          false,
+          0,
+        );
+        const [chatPublicationRow] = publication!.messageRefs;
+        const params = {
+          ...scope,
+          messageId: 'canonical',
+          text: 'original',
+          userSubmittedPaths: ['/text'],
+        };
+        const metadata = { insertOnly: true, chatPublicationRow, createdAtOnInsert: turnStartedAt };
+        const attempts = await Promise.all([
+          saveMessage(mockCtx, params, metadata),
+          saveMessage(mockCtx, params, metadata),
+        ]);
+        expect(attempts.filter(Boolean)).toHaveLength(1);
+        expect(attempts.find(Boolean)?.createdAt).toEqual(turnStartedAt);
+        const retry = { ...metadata, createdAtOnInsert: new Date('2027-01-01') };
+        expect(await saveMessage(mockCtx, { ...params, text: 'retry' }, retry)).toBeNull();
+        expect(await saveMessage(mockCtx, { ...params, messageId: 'different' }, retry)).toBeNull();
+        expect(await saveMessage({ userId: 'another-user' }, params, retry)).toBeNull();
+        expect(await Message.findById(chatPublicationRow).lean()).toMatchObject({
+          ...scope,
+          messageId: 'canonical',
+          text: 'original',
+          createdAt: turnStartedAt,
+        });
+        expect(
+          await publications.reconcileChatPublication(
+            scope.user,
+            scope.conversationId,
+            publication!,
+          ),
+        ).toBe(false);
+        expect(await saveMessage(mockCtx, params, retry)).toBeNull();
+        expect(await Message.countDocuments({ conversationId: scope.conversationId })).toBe(0);
       });
 
       it('applies on the insert-only writer', async () => {
@@ -1722,6 +2052,47 @@ describe('Message Operations', () => {
       );
       expect(logger.info).not.toHaveBeenCalled();
     });
+
+    it('adds to the stored attachments without replacing them when asked to append', async () => {
+      const conversationId = uuidv4();
+      const row = { messageId: 'answer', conversationId, user: 'user123', isCreatedByUser: false };
+      const kept = { type: 'image', file_id: 'kept' };
+      const download = { filename: 'report.csv', filepath: '/download/report.csv' };
+      const search = { type: 'web_search', toolCallId: 'call_2' };
+      await saveMessage(mockCtx, { ...row, attachments: [kept, download] });
+
+      await saveMessage(
+        mockCtx,
+        {
+          ...row,
+          text: 'resumed',
+          attachments: [download, { file_id: 'added' }, search],
+        },
+        { appendAttachments: true },
+      );
+
+      const stored = await Message.findOne({ messageId: 'answer' }).lean();
+      expect(stored?.text).toBe('resumed');
+      expect(stored?.attachments).toEqual([kept, download, { file_id: 'added' }, search]);
+    });
+
+    it('appends the unsaved-file notice of another tool call that names the same file', async () => {
+      const conversationId = uuidv4();
+      const row = { messageId: 'shared', conversationId, user: 'user123', isCreatedByUser: false };
+      const notice = { type: 'a2a_dropped_file', filename: 'report.pdf' };
+      const first = { ...notice, toolCallId: 'call_1' };
+      const second = { ...notice, toolCallId: 'call_2' };
+      await saveMessage(mockCtx, { ...row, attachments: [first] });
+
+      await saveMessage(
+        mockCtx,
+        { ...row, attachments: [first, second] },
+        { appendAttachments: true },
+      );
+
+      const stored = await Message.findOne({ messageId: 'shared' }).lean();
+      expect(stored?.attachments).toEqual([first, second]);
+    });
   });
 
   describe('bulkSaveMessages', () => {
@@ -2012,6 +2383,142 @@ describe('Message Operations', () => {
       await expect(
         updateMessage(mockCtx.userId, { messageId: 'nonexistent', text: 'Test' }),
       ).rejects.toThrow('Message not found or user not authorized.');
+    });
+  });
+
+  describe('addToolRating', () => {
+    const rating: ToolRating = { verdict: 'no', probability: 0.2, reason: 'cut_off' };
+    const add = (toolCallId: string, stepId?: string, userId = 'user123') =>
+      createMessageMethods(mongoose).addToolRating({
+        rating,
+        userId,
+        stepId,
+        toolCallId,
+        messageId: 'msg123',
+        conversationId: String(mockMessageData.conversationId),
+      });
+    const call = (id: string, stepId?: string, earlier?: ToolRating) => ({
+      type: 'tool_call',
+      tool_call: { id, ...(stepId && { stepId }), ...(earlier && { rating: earlier }) },
+    });
+    const ratings = async () => {
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean<{
+        content: ReturnType<typeof call>[];
+      }>();
+      return stored?.content.map((part) => part.tool_call.rating);
+    };
+
+    it('rates only the call of the named step', async () => {
+      const content = [call('a', 's1'), call('a', 's2'), call('a')];
+      await saveMessage(mockCtx, { ...mockMessageData, content });
+      expect(await add('a', 's2')).toBe(true);
+      expect(await ratings()).toEqual([undefined, rating, undefined]);
+      expect(await add('a')).toBe(true);
+      expect(await ratings()).toEqual([undefined, rating, rating]);
+    });
+
+    it('leaves a paused reply open for the reason that it ended', async () => {
+      const methods = createMessageMethods(mongoose);
+      const messageId = 'msg123';
+      const conversationId = String(mockMessageData.conversationId);
+      const content = [call('a', 's1')];
+      await saveMessage(mockCtx, { ...mockMessageData, unfinished: true, content });
+      const { updatedAt } = await Message.findOne({ messageId }).orFail();
+      const endedAt = updatedAt ?? new Date();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(await add('a', 's1')).toBe(true);
+      const named = { messageId, conversationId, toolCallId: 'a', stepId: 's1' };
+      expect(await methods.acceptToolRating({ ...named, userId: 'user123' })).toBe(true);
+      const reason = { user: 'user123', conversationId, messageId, error: 'expired', endedAt };
+      expect(await methods.appendPausedMessageError(reason)).toBe(true);
+    });
+
+    it('is lost when the answer was written anew before it came', async () => {
+      await saveMessage(mockCtx, { ...mockMessageData, content: [call('a', 'old')] });
+      await saveMessage(mockCtx, { ...mockMessageData, content: [call('a', 'new'), call('a')] });
+      await saveMessage(mockCtx, {
+        ...mockMessageData,
+        messageId: 'msg456',
+        content: [call('a', 'old')],
+      });
+      expect(await add('a', 'old')).toBe(false);
+      expect(await ratings()).toEqual([undefined, undefined]);
+      const other = await Message.findOne({ messageId: 'msg456' }).lean();
+      expect(JSON.stringify(other?.content)).not.toContain('rating');
+    });
+
+    it('keeps the first rating of a call', async () => {
+      const first: ToolRating = { verdict: 'yes', accepted: true };
+      await saveMessage(mockCtx, { ...mockMessageData, content: [call('a', 's1', first)] });
+      expect(await add('a', 's1')).toBe(false);
+      expect(await ratings()).toEqual([first]);
+    });
+
+    it("changes nothing in another user's message, or before the message is stored", async () => {
+      expect(await add('a', 's1')).toBe(false);
+      await saveMessage(mockCtx, { ...mockMessageData, content: [call('a', 's1')] });
+      expect(await add('a', 's1', 'someone')).toBe(false);
+      expect(await ratings()).toEqual([undefined]);
+    });
+  });
+
+  describe('acceptToolRating', () => {
+    const accept = (
+      input: Partial<
+        Parameters<ReturnType<typeof createMessageMethods>['acceptToolRating']>[0]
+      > = {},
+    ) =>
+      createMessageMethods(mongoose).acceptToolRating({
+        userId: 'user123',
+        conversationId: String(mockMessageData.conversationId),
+        messageId: 'msg123',
+        toolCallId: 'call_1',
+        ...input,
+      });
+    const rating = { verdict: 'no', probability: 0.2, reason: 'cut_off' };
+    const call = (stepId?: string, rated = true) => ({
+      type: 'tool_call',
+      tool_call: {
+        id: 'call_1',
+        name: 'read_log',
+        ...(stepId && { stepId }),
+        ...(rated && { rating }),
+      },
+    });
+    const accepted = async () => {
+      const stored = await Message.findOne({ messageId: 'msg123' }).lean<{
+        content: ReturnType<typeof call>[];
+      }>();
+      return stored?.content.map((part) => part.tool_call.rating);
+    };
+
+    it('marks only the named call and keeps what the check said', async () => {
+      await saveMessage(mockCtx, { ...mockMessageData, content: [call('step_1'), call('step_2')] });
+      expect(await accept({ stepId: 'step_2' })).toBe(true);
+      expect(await accepted()).toEqual([rating, { ...rating, accepted: true }]);
+    });
+
+    it('finds a call without a step only when none is named', async () => {
+      await saveMessage(mockCtx, { ...mockMessageData, content: [call(), call('step_1')] });
+      expect(await accept({ stepId: 'step_9' })).toBe(false);
+      expect(await accept()).toBe(true);
+      expect(await accepted()).toEqual([{ ...rating, accepted: true }, rating]);
+    });
+
+    it.each([
+      ['another user', { userId: 'someone' }],
+      ['another conversation', { conversationId: uuidv4() }],
+      ['another call', { toolCallId: 'call_2' }],
+    ])('changes nothing for %s', async (_name, other) => {
+      await saveMessage(mockCtx, { ...mockMessageData, content: [call()] });
+      expect(await accept(other)).toBe(false);
+      expect(await accepted()).toEqual([rating]);
+    });
+
+    it('never adds a rating to a call that has none', async () => {
+      await saveMessage(mockCtx, { ...mockMessageData, content: [call(undefined, false)] });
+      expect(await accept()).toBe(false);
+      expect(await accepted()).toEqual([undefined]);
     });
   });
 
@@ -3815,6 +4322,118 @@ describe('Message Operations', () => {
     });
   });
 
+  describe('saveMessage provider items', () => {
+    const providerItems = {
+      origin: 'digest',
+      items: [{ id: 'rs_1', encrypted_content: 'opaque' }],
+    };
+    const replay = {
+      anthropic: { model: 'claude-test', blocks: [{ type: 'thinking', signature: 'SIG_1' }] },
+    };
+    const toolCall = { id: 'call_1', name: 'lookup', args: '{}' };
+    const response = (withItems = true) => ({
+      ...mockMessageData,
+      isCreatedByUser: false,
+      content: [
+        { type: 'think', think: 'plan', ...(withItems && { provider_replay: replay }) },
+        { type: 'tool_call', tool_call: withItems ? { ...toolCall, providerItems } : toolCall },
+      ],
+    });
+    const readStored = async () =>
+      Message.findOne({ messageId: 'msg123' }).select('+providerItems').lean();
+
+    it('moves provider items and signed reasoning out of content into a select:false field', async () => {
+      const returned = await saveMessage(mockCtx, response() as never);
+      expect(JSON.stringify(returned)).not.toContain('opaque');
+      expect(JSON.stringify(returned)).not.toContain('SIG_1');
+
+      const stored = await readStored();
+      expect(stored?.providerItems).toEqual({
+        'tool:1:call_1': providerItems,
+        'think:0': { hash: thinkReplayHash('plan'), replay },
+      });
+      expect(JSON.stringify(stored?.content)).not.toContain('opaque');
+      expect(JSON.stringify(stored?.content)).not.toContain('SIG_1');
+
+      for (const read of [
+        await Message.findOne({ messageId: 'msg123' }).lean(),
+        (await getMessages({ messageId: 'msg123' }))[0],
+        (await getMessages({ messageId: 'msg123' }, CLIENT_MESSAGE_SELECT))[0],
+      ]) {
+        expect(read).not.toHaveProperty('providerItems');
+        expect(JSON.stringify(read)).not.toContain('SIG_1');
+      }
+
+      const [history] = await getMessages({ messageId: 'msg123' }, '+providerItems');
+      expect(history.providerItems).toEqual(stored?.providerItems);
+
+      // Paused-then-resumed save preserves earlier keys when rebuilt content omits them,
+      // merges new keys within budget, and drops providerItems if accumulated size exceeds 2 MB.
+      await saveMessage(mockCtx, response(false) as never);
+      expect((await readStored())?.providerItems).toEqual(stored?.providerItems);
+
+      const next = { origin: 'digest', items: [{ id: 'rs_2', encrypted_content: 'opaque-2' }] };
+      await saveMessage(mockCtx, {
+        ...response(false),
+        content: [
+          ...response(false).content,
+          { type: 'tool_call', tool_call: { id: 'call_2', name: 'lookup', providerItems: next } },
+        ],
+      } as never);
+      expect((await readStored())?.providerItems).toEqual({
+        ...stored?.providerItems,
+        'tool:2:call_2': next,
+      });
+
+      const halfCap = 'x'.repeat(Math.floor(MAX_PROVIDER_ITEMS_CHARS * 0.6));
+      await saveMessage(mockCtx, {
+        ...response(false),
+        messageId: 'cap-merge',
+        content: [
+          { type: 'tool_call', tool_call: { id: 'call_a', providerItems: { d: halfCap } } },
+        ],
+      } as never);
+      await saveMessage(mockCtx, {
+        ...response(false),
+        messageId: 'cap-merge',
+        content: [
+          { type: 'tool_call', tool_call: { id: 'call_b', providerItems: { d: halfCap } } },
+        ],
+      } as never);
+      const capped = await Message.findOne({ messageId: 'cap-merge' })
+        .select('+providerItems')
+        .lean();
+      expect(capped).not.toHaveProperty('providerItems');
+    });
+
+    it('rejects provider items on user messages, user-submitted rows, updates, and bulk saves', async () => {
+      const forged = {
+        providerItems: { call_1: providerItems },
+        'providerItems.call_2': providerItems,
+      };
+      await saveMessage(mockCtx, { ...response(), isCreatedByUser: true, ...forged } as never);
+      await saveMessage(mockCtx, {
+        ...response(),
+        messageId: 'submitted-1',
+        isUserSubmitted: true,
+        ...forged,
+      } as never);
+      await updateMessage('user123', {
+        messageId: 'msg123',
+        content: response().content,
+        ...forged,
+      });
+      await bulkSaveMessages([{ ...response(), messageId: 'bulk-1', ...forged }]);
+      for (const messageId of ['msg123', 'submitted-1', 'bulk-1']) {
+        const stored = await Message.findOne({ messageId }).select('+providerItems').lean();
+        expect(stored).toBeTruthy();
+        expect(stored).not.toHaveProperty('providerItems');
+        expect(JSON.stringify(stored?.content)).not.toContain('SIG_1');
+        expect(JSON.stringify(stored?.content)).not.toContain('opaque');
+      }
+    });
+  });
+
   describe('CLIENT_MESSAGE_SELECT projection', () => {
     it('returns what started a turn to the client read and to no other', async () => {
       const conversationId = uuidv4();
@@ -3858,6 +4477,74 @@ describe('Message Operations', () => {
       }
       for (const message of wire(await getMessages(filter, 'text messageId'))) {
         expect(message).not.toHaveProperty('trigger');
+      }
+    });
+
+    it('keeps _id-only message reads pure inclusion when playground history witnessing is wired', async () => {
+      const conversationId = uuidv4();
+      const userId = 'docdb-proj-user';
+      const first = await Message.create({
+        messageId: 'docdb-msg-1',
+        conversationId,
+        user: userId,
+        isCreatedByUser: true,
+        sender: 'User',
+        text: 'full body that must not be over-fetched',
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        playgroundEdge: 'pending-op',
+      });
+      const second = await Message.create({
+        messageId: 'docdb-msg-2',
+        conversationId,
+        user: userId,
+        isCreatedByUser: false,
+        sender: 'Agent',
+        text: 'second page body',
+        createdAt: new Date('2026-01-01T00:01:00.000Z'),
+      });
+      const wired = createMethods(mongoose);
+      const projections: Array<Record<string, number> | undefined> = [];
+      const originalFind = Message.collection.find.bind(Message.collection);
+      const findSpy = jest
+        .spyOn(Message.collection, 'find')
+        .mockImplementation((queryFilter, options) => {
+          projections.push(options?.projection);
+          return originalFind(queryFilter, options);
+        });
+      try {
+        const listed = await wired.getMessages({ conversationId, user: userId }, '_id');
+        const page1 = await wired.getMessagesByCursor(
+          { conversationId, user: userId },
+          { select: '_id', limit: 1 },
+        );
+        const page2 = await wired.getMessagesByCursor(
+          { conversationId, user: userId },
+          { select: '_id', limit: 1, cursor: page1.nextCursor },
+        );
+        const saved = await wired.saveConvo(
+          { userId },
+          { conversationId, endpoint: EModelEndpoint.agents, title: 'DocDB test' },
+        );
+
+        expect(listed).toEqual([{ _id: first._id }, { _id: second._id }]);
+        expect(page1.messages).toEqual([{ _id: second._id }]);
+        expect(page1.nextCursor).toBeTruthy();
+        expect(page2.messages).toEqual([{ _id: first._id }]);
+        expect(page2.nextCursor).toBeNull();
+        expect(saved).toMatchObject({ messages: [first._id, second._id] });
+      } finally {
+        findSpy.mockRestore();
+      }
+      expect(projections.length).toBeGreaterThanOrEqual(4);
+      for (const projection of projections) {
+        expect(projection).toBeDefined();
+        expect(Object.values(projection!)).not.toContain(0);
+        expect(projection).toMatchObject({
+          _id: 1,
+          playgroundEdge: 1,
+          playgroundTurn: 1,
+          playgroundSequence: 1,
+        });
       }
     });
 
@@ -7166,5 +7853,32 @@ describe('disconnect snapshot writes', () => {
       await saveMessage(ctx, { ...terminal, text: 'stale' }, { snapshot: 'promote' }),
     ).toBeNull();
     expect(await Message.findOne({ messageId: partial.messageId })).toMatchObject(terminal);
+  });
+});
+
+describe('addPluginNotes', () => {
+  const target = { user: 'user-notes', conversationId: uuidv4() };
+  const notes = [{ plugin: 'Style', text: 'Be short.' }];
+
+  it('goes behind what plugins said about the message before', async () => {
+    const { addPluginNotes, findStartNotes } = createMessageMethods(mongoose);
+    const earlier = { plugin: 'Calendar', text: 'It ships on Friday.' };
+    await Message.create([
+      { ...target, messageId: 'question', isCreatedByUser: true, pluginContext: [earlier] },
+      { ...target, messageId: 'answer', isCreatedByUser: false },
+    ]);
+    expect(await addPluginNotes({ ...target, messageId: 'question', notes })).toBe(true);
+    expect(await addPluginNotes({ ...target, messageId: 'answer', notes })).toBe(false);
+    expect(await addPluginNotes({ ...target, user: 'x', messageId: 'question', notes })).toBe(
+      false,
+    );
+    const [question] = await Message.find({ messageId: 'question' }).lean();
+    expect(question.pluginContext).toEqual([earlier, ...notes]);
+
+    expect(await findStartNotes(target.user, target.conversationId)).toEqual([]);
+    const start = { plugin: 'Style', text: 'Be kind.', isStart: true };
+    expect(await addPluginNotes({ ...target, messageId: 'question', notes: [start] })).toBe(true);
+    expect(await findStartNotes(target.user, target.conversationId)).toEqual([start]);
+    expect(await findStartNotes('someone-else', target.conversationId)).toEqual([]);
   });
 });

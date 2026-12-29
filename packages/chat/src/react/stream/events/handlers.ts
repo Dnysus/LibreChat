@@ -30,6 +30,8 @@ const getSkillQueryKeys = (): readonly QueryKeys[] => [
   QueryKeys.skill,
   QueryKeys.skillFiles,
   QueryKeys.skillFileContent,
+  QueryKeys.skillRevisions,
+  QueryKeys.skillSuggestions,
   QueryKeys.skillTree,
   QueryKeys.skillNodeContent,
 ];
@@ -45,7 +47,7 @@ export type EventHandlers = Pick<
   | 'flushPendingDeltas'
 > &
   Pick<TurnHandlers, 'messageHandler' | 'syncHandler' | 'createdHandler' | 'titleHandler'> &
-  Pick<AbortHandlers, 'errorHandler'> & {
+  Pick<AbortHandlers, 'errorHandler' | 'refusedHandler'> & {
     finalHandler: FinalHandler;
     attachmentHandler: AttachmentHandler;
   };
@@ -102,16 +104,22 @@ export function useEventHandlers({
         submission,
       );
       if (mode != null) preset.codeApprovalMode = mode;
+      /** The send's project stays on the rebuilt chat: a new chat that drops it no longer matches
+       *  its `?projectId` address, and the route would start it over, discarding the failed turn. */
+      const chatProjectId = submission.conversation?.chatProjectId;
       newConversation({
         // Endpoint preset parsing omits code decisions. Carry them on the conversation template
         // too, so rebuilding after a first-turn stream failure cannot discard the implicit pick.
         template: {
           conversationId,
+          ...(chatProjectId != null && { chatProjectId }),
           ...(mode != null && { codeApprovalMode: mode }),
           codeEnvironmentMode: preset.codeEnvironmentMode,
           codeWorkspaces: preset.codeWorkspaces,
         },
         preset,
+        /** A comparison pane stays, so a retry reaches both models. */
+        keepAddedConvos: true,
       });
     },
     [newConversation, queryClient, recoverApproval],
@@ -168,6 +176,7 @@ export function useEventHandlers({
     lastAnnouncementTimeRef,
     onSkillAuthoringComplete,
     onSubagentIndexChange,
+    onArtifactVersion: services.artifacts?.onVersion,
   });
   const attachmentHandler = useAttachmentHandler(services.files.onAttachment);
 
@@ -245,13 +254,14 @@ export function useEventHandlers({
   };
   const { messageHandler, syncHandler, createdHandler, titleHandler } = useTurnHandlers(ctx);
   const finalHandler = useFinalHandler(ctx);
-  const { errorHandler } = useAbortHandlers(ctx);
+  const { errorHandler, refusedHandler } = useAbortHandlers(ctx);
 
   return {
     stepHandler,
     syncHandler,
     finalHandler,
     errorHandler,
+    refusedHandler,
     clearStepMaps,
     messageHandler,
     createdHandler,

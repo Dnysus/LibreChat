@@ -64,6 +64,8 @@ import type { UsageMetadata } from '~/stream/interfaces/IJobStore';
 import type { HostSubagentTaskConfig } from './subagentDelivery';
 import type { ActivitySnapshot, ActivityTree } from './digest';
 import type { AppliedSubagentSteer } from './activity';
+import type { TurnUsage } from '~/insights/record';
+import type { AgentUsage } from '~/insights/runs';
 import {
   SubagentPublicRecorder,
   SUBAGENT_ACTIVITY_LIMITS,
@@ -80,10 +82,14 @@ import {
   getWorkspaceDispatchLease,
   withDetachedWorkspaceDispatch,
 } from '~/stream/internal/providerLease';
+import {
+  describeStackFrames,
+  describeErrorCauses,
+  redactSubagentUpdate,
+} from './failures/subagent';
 import { boundSubagentActivityUpdate, SubagentActivityStream } from './subagentActivity';
 import { createSubagentAttemptKey, createSubagentThreadId } from './subagentThreadIds';
 import { SubagentContentJournal, subagentContentFrame } from './subagentContent';
-import { describeErrorCauses, describeStackFrames } from './failures/subagent';
 import { ActivityRecorder, activityTreeFromProjection } from './digest';
 import { runWithDetachedSubagentUsage } from './subagentTaskContext';
 import { SUBAGENT_COMPLETION_DELIVERY } from './subagentDelivery';
@@ -94,6 +100,7 @@ import { WorkspaceToolHttpError } from '~/code/workspace';
 import { retainMCPRequestContext } from '~/mcp/request';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { recordPayload } from '~/telemetry/memory';
+import { settleSubagent } from '~/insights/tools';
 import { InMemoryEventTransport } from '~/stream';
 import { aggregateEmittedUsage } from './usage';
 
@@ -221,6 +228,8 @@ interface PreparedThread {
 }
 
 interface HostSubagentTaskStartRequest extends SubagentTaskStartRequest {
+  agentUsage?: AgentUsage;
+  turnUsage?: TurnUsage;
   requestScopedConnections?: RequestScopedMCPConnectionStore;
   scheduleMCPIdentity?: ScheduledMCPIdentity | null;
   trigger?: RunTrigger;
@@ -1727,7 +1736,9 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     }
 
     let started: SubagentTaskStartResult;
+    const releaseUsage = (request as HostSubagentTaskStartRequest).agentUsage?.hold();
     let executionStarted = false;
+    let childStarted = false;
     let releaseContext: (() => void) | undefined;
     try {
       if (context) releaseContext = retainMCPRequestContext(context);
@@ -1917,7 +1928,8 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
               };
               const activityRuntime: SubagentTaskRuntime = {
                 ...runtime,
-                reportProgress: (event) => {
+                reportProgress: (reported) => {
+                  const event = redactSubagentUpdate(reported);
                   const {
                     phase: _phase,
                     data: _data,
@@ -2007,9 +2019,10 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
                   canDispatchDetached: () => (completed || ownsLease()) && canDetach(),
                 },
                 () =>
-                  runWithDetachedSubagentUsage(detachedUsage, () =>
-                    request.run(activityRuntime, preparedThread.initialMessages),
-                  ),
+                  runWithDetachedSubagentUsage(detachedUsage, () => {
+                    childStarted = true;
+                    return request.run(activityRuntime, preparedThread.initialMessages);
+                  }),
               );
               if (runtime.signal.aborted) {
                 throw runtime.signal.reason ?? new Error('Subagent task was cancelled.');
@@ -2156,14 +2169,20 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
             () => undefined,
           );
           lease.execution = settlement;
-          if (!releaseContext) return execution;
+          settleSubagent((request as HostSubagentTaskStartRequest).turnUsage, execution, {
+            signal: runtime.signal,
+            started: () => childStarted,
+          });
+          if (!releaseContext && !releaseUsage) return execution;
           return execution.finally(() => {
+            releaseUsage?.();
             if (releaseContext) runtime.signal.removeEventListener('abort', releaseContext);
             releaseContext?.();
           });
         }, 'subagent'),
       });
     } catch (error) {
+      releaseUsage?.();
       releaseContext?.();
       if (ownsLease && this.activeThreads.get(lockKey) === lease) {
         this.activeThreads.delete(lockKey);
@@ -2173,13 +2192,17 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
 
     if (started.accepted && started.isNew) {
       lease.taskId = started.task.taskId;
-      if (releaseContext) {
+      if (releaseContext || releaseUsage) {
         // The SDK skips run() if cancellation wins before its launch microtask.
         queueMicrotask(() => {
-          if (!executionStarted) releaseContext?.();
+          if (!executionStarted) {
+            releaseUsage?.();
+            releaseContext?.();
+          }
         });
       }
     } else {
+      releaseUsage?.();
       releaseContext?.();
       if (ownsLease && this.activeThreads.get(lockKey) === lease) {
         this.activeThreads.delete(lockKey);
@@ -4430,9 +4453,17 @@ function completionWakeupStore(
   requestScopedConnections?: RequestScopedMCPConnectionStore,
   completionWakeups = true,
   trigger?: RunTrigger,
+  agentUsage?: AgentUsage,
+  turnUsage?: TurnUsage,
 ): CompletionWakeupStore {
   const captured = identity && Object.freeze(structuredClone(identity));
-  const cacheable = !captured && !trigger && !requestScopedConnections && completionWakeups;
+  const cacheable =
+    !agentUsage &&
+    !turnUsage &&
+    !captured &&
+    !trigger &&
+    !requestScopedConnections &&
+    completionWakeups;
   const existing = cacheable ? completionWakeupStores.get(store) : undefined;
   if (existing != null) {
     return existing;
@@ -4442,6 +4473,8 @@ function completionWakeupStore(
     start: (request) => {
       const hostRequest: HostSubagentTaskStartRequest = {
         ...request,
+        agentUsage,
+        turnUsage,
         completionDelivery: completionWakeups ? SUBAGENT_COMPLETION_DELIVERY : undefined,
         requestScopedConnections,
         scheduleMCPIdentity: captured ?? null,
@@ -4471,6 +4504,8 @@ export function buildSubagentThreadTaskConfig(
   scope: Omit<SubagentThreadScope, 'version'>,
   options: {
     completionWakeups?: boolean;
+    agentUsage?: AgentUsage;
+    turnUsage?: TurnUsage;
     scheduleMCPIdentity?: ScheduledMCPIdentity;
     requestScopedConnections?: RequestScopedMCPConnectionStore;
     /** The context the host built for this run. Its tasks keep the run's trigger from it. */
@@ -4478,13 +4513,18 @@ export function buildSubagentThreadTaskConfig(
   } = {},
 ): HostSubagentTaskConfig {
   const taskStore =
-    options.completionWakeups === true || options.requestScopedConnections
+    options.completionWakeups === true ||
+    options.requestScopedConnections ||
+    options.agentUsage ||
+    options.turnUsage
       ? completionWakeupStore(
           store,
           options.scheduleMCPIdentity,
           options.requestScopedConnections,
           options.completionWakeups === true,
           captureTrigger(options.runContext),
+          options.agentUsage,
+          options.turnUsage,
         )
       : store;
   return {

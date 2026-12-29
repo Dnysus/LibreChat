@@ -148,6 +148,30 @@ describe('definitions.ts', () => {
         expect(actionDef?.parameters?.required).toContain('longitude');
       });
 
+      it.each([
+        ['getStock_action_aHR0cHM6Ly', 'getStock_action_YXBpLmV4YW'],
+        ['getStock_action_YXBpLmV4YW', 'getStock_action_aHR0cHM6Ly'],
+      ])('reports the other name of an action listed as %s', async (name, aliasName) => {
+        const present = 'getStock_action_YXBpLmV4YW';
+        const names = { present, older: 'getStock_action_aHR0cHM6Ly' };
+        const same = { present: 'getPing_action_a_io', older: 'getPing_action_a_io' };
+        const result = await loadToolDefinitions(
+          { userId: 'user-123', agentId: 'agent-123', tools: [name, same.present] },
+          {
+            getOrFetchMCPServerTools: mockGetOrFetchMCPServerTools,
+            isBuiltInTool: mockIsBuiltInTool,
+            getActionToolDefinitions: async () => [
+              { name, names },
+              { name: same.present, names: same },
+            ],
+          },
+        );
+        expect(result.mcpToolAliases).toEqual([{ name, aliasName, present }]);
+        expect(result.toolDefinitions.find((tool) => tool.name === name)).not.toHaveProperty(
+          'names',
+        );
+      });
+
       it('should handle action definitions without parameters', async () => {
         const mockActionDefs: ActionToolDefinition[] = [
           {
@@ -635,6 +659,64 @@ describe('definitions.ts', () => {
           resolvedToolCount: 0,
           unloaded: [],
         });
+      });
+
+      it('orders tools of an mcp_all placeholder by name with stableContext', async () => {
+        const names = ['zeta_mcp_warehouse', 'alpha_mcp_warehouse', 'mid_mcp_warehouse'];
+        const load = async (order: string[]) => {
+          const catalog = Object.fromEntries(
+            order.map((name) => [
+              name,
+              {
+                function: {
+                  name,
+                  description: name,
+                  parameters: { type: 'object', properties: {} },
+                },
+              },
+            ]),
+          );
+          const result = await loadToolDefinitions(
+            {
+              userId: 'user-123',
+              agentId: 'agent-123',
+              tools: ['sys__all__sys_mcp_warehouse'],
+              config: { endpoints: { agents: { promptCache: { stableContext: true } } } },
+            },
+            {
+              getOrFetchMCPServerTools: jest.fn().mockResolvedValue(catalog),
+              isBuiltInTool: mockIsBuiltInTool,
+            },
+          );
+          return result.toolDefinitions.map((d) => d.name);
+        };
+
+        const forward = await load(names);
+        const reversed = await load([...names].reverse());
+        expect(forward).toEqual(['alpha_mcp_warehouse', 'mid_mcp_warehouse', 'zeta_mcp_warehouse']);
+        expect(reversed).toEqual(forward);
+      });
+
+      it('keeps the catalog order of an mcp_all placeholder without stableContext', async () => {
+        const catalog = Object.fromEntries(
+          ['zeta_mcp_warehouse', 'alpha_mcp_warehouse'].map((name) => [
+            name,
+            {
+              function: { name, description: name, parameters: { type: 'object', properties: {} } },
+            },
+          ]),
+        );
+        const result = await loadToolDefinitions(
+          { userId: 'user-123', agentId: 'agent-123', tools: ['sys__all__sys_mcp_warehouse'] },
+          {
+            getOrFetchMCPServerTools: jest.fn().mockResolvedValue(catalog),
+            isBuiltInTool: mockIsBuiltInTool,
+          },
+        );
+        expect(result.toolDefinitions.map((d) => d.name)).toEqual([
+          'zeta_mcp_warehouse',
+          'alpha_mcp_warehouse',
+        ]);
       });
 
       it('refreshes a non-empty server catalog once when the selected tool is missing', async () => {

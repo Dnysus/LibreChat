@@ -74,7 +74,7 @@ type PersistedState = {
   conversationId: string;
   label: string;
   retryLabel: string;
-  messageFingerprint: string;
+  messages: unknown;
   uiFingerprint: string;
 };
 type SharePayload = {
@@ -146,10 +146,30 @@ function fingerprintUI(messages: StoredMessage[]) {
     .digest('hex');
 }
 
-function fingerprintMessages(messages: StoredMessage[]) {
-  return createHash('sha256')
-    .update(JSON.stringify(canonicalize(messages)))
-    .digest('hex');
+/** The history once its last answer is saved as finished and holds `text`. The text is on screen
+ *  while it streams, before that final save, so a single read can catch an earlier version. */
+async function getFinishedMessages(
+  page: Page,
+  token: string,
+  conversationId: string,
+  text: string,
+): Promise<StoredMessage[]> {
+  let messages: StoredMessage[] = [];
+  await expect
+    .poll(
+      async () => {
+        messages = await getMessages(page, token, conversationId);
+        const last = messages.at(-1);
+        return (
+          last?.isCreatedByUser === false &&
+          last.unfinished === false &&
+          JSON.stringify(last).includes(text)
+        );
+      },
+      { timeout: 30_000, message: `the answer "${text}" should be saved as finished` },
+    )
+    .toBe(true);
+  return messages;
 }
 
 function writeState(state: PersistedState) {
@@ -258,7 +278,7 @@ async function selectMcpAppServer(page: Page) {
 
 function appFrame(page: Page, toolName = 'show_app', occurrence = 0): FrameLocator {
   return page
-    .locator(`iframe[title="MCP App: ${toolName}"]`)
+    .locator(`iframe[title="MCP app: ${toolName}"]`)
     .nth(occurrence)
     .contentFrame()
     .locator('iframe')
@@ -300,7 +320,7 @@ async function expectConnectedApp(
 }
 
 async function expectAppHeight(page: Page, occurrence: number) {
-  const outerFrame = page.locator('iframe[title="MCP App: show_app"]').nth(occurrence);
+  const outerFrame = page.locator('iframe[title="MCP app: show_app"]').nth(occurrence);
   const container = outerFrame.locator('..');
   await expect(outerFrame).toHaveCSS('height', '260px');
   await expect(outerFrame).toHaveCSS('width', '640px');
@@ -308,7 +328,7 @@ async function expectAppHeight(page: Page, occurrence: number) {
 }
 
 async function expectAppFramesOutsidePanels(page: Page, count: number) {
-  const outerFrames = page.locator('iframe[title="MCP App: show_app"]');
+  const outerFrames = page.locator('iframe[title="MCP app: show_app"]');
   await expect(outerFrames).toHaveCount(count);
   for (let index = 0; index < count; index += 1) {
     await expect(outerFrames.nth(index)).toBeVisible();
@@ -383,7 +403,7 @@ async function readEvents(page: Page): Promise<DebugEvent[]> {
 async function createShare(page: Page, conversationId: string): Promise<SharePayload> {
   await page.getByRole('button', { name: 'Chat options' }).click();
   await page.getByTestId('share-conversation-menu-item').click();
-  const dialog = page.getByRole('dialog', { name: 'Share link to chat' });
+  const dialog = page.getByRole('dialog', { name: 'Share chat' });
   await expect(dialog).toBeVisible();
 
   const [response] = await Promise.all([
@@ -448,7 +468,7 @@ test.describe('MCP Apps full integration', () => {
       `frame-ancestors ${CHAT_ORIGIN}`,
     );
 
-    const outerFrame = page.locator('iframe[title="MCP App: show_app"]').nth(0);
+    const outerFrame = page.locator('iframe[title="MCP app: show_app"]').nth(0);
     const sandboxUrl = await outerFrame.getAttribute('data-sandbox-url');
     expect(sandboxUrl).toBeTruthy();
     expect(new URL(sandboxUrl!).origin).not.toBe(new URL(page.url()).origin);
@@ -461,7 +481,7 @@ test.describe('MCP Apps full integration', () => {
     );
     await expect(outerFrame).toHaveAttribute('allow', 'geolocation; clipboard-write');
 
-    const innerFrame = page.frameLocator('iframe[title="MCP App: show_app"]').locator('iframe');
+    const innerFrame = page.frameLocator('iframe[title="MCP app: show_app"]').locator('iframe');
     await expect(innerFrame).toHaveAttribute('sandbox', 'allow-scripts allow-forms');
     await expect(innerFrame).toHaveAttribute('allow', 'geolocation; clipboard-write');
 
@@ -625,22 +645,22 @@ test.describe('MCP Apps full integration', () => {
     await expect(messagesView(page).getByText(`E2E MCP App complete: ${retryLabel}`)).toBeVisible({
       timeout: 60_000,
     });
-    await expect(page.locator('iframe[title="MCP App: show_app"]')).toHaveCount(1);
+    await expect(page.locator('iframe[title="MCP app: show_app"]')).toHaveCount(1);
     await page
       .locator('[data-mcp-app-view]')
       .nth(1)
       .getByRole('button', { name: 'Open app' })
       .click();
     expect((await failedSandboxResponse).status()).toBe(503);
-    await expect(page.locator('iframe[title="MCP App: show_app"]')).toHaveCount(2);
+    await expect(page.locator('iframe[title="MCP app: show_app"]')).toHaveCount(2);
 
-    const retryOuterFrame = page.locator('iframe[title="MCP App: show_app"]').nth(1);
+    const retryOuterFrame = page.locator('iframe[title="MCP app: show_app"]').nth(1);
     await retryOuterFrame.evaluate((frame) => {
       frame.dataset.retryTarget = 'retained';
     });
     const retryContainer = retryOuterFrame.locator('..');
     const retryAlert = retryContainer.getByRole('alert');
-    await expect(retryAlert).toContainText('Interactive view failed to load.', {
+    await expect(retryAlert).toContainText('Interactive view failed to load', {
       timeout: 30_000,
     });
     expect(retrySandboxRequests).toHaveLength(1);
@@ -691,7 +711,7 @@ test.describe('MCP Apps full integration', () => {
     expect(linkViewCsp).toContain("connect-src 'none'");
     expect(linkViewCsp).toContain("frame-src 'none'");
 
-    const linkOuterFrame = page.locator('iframe[title="MCP App: show_link_app"]');
+    const linkOuterFrame = page.locator('iframe[title="MCP app: show_link_app"]');
     const linkButton = linkApp.getByTestId('open-link');
     await app.getByTestId('call-tool').focus();
     await expect(app.getByTestId('call-tool')).toBeFocused();
@@ -772,7 +792,12 @@ test.describe('MCP Apps full integration', () => {
     const conversationPath = new URL(page.url()).pathname;
     const conversationId = conversationPath.split('/').pop();
     expect(conversationId).toMatch(/^[0-9a-fA-F-]{36}$/);
-    const persistedMessages = await getMessages(page, token, conversationId!);
+    const persistedMessages = await getFinishedMessages(
+      page,
+      token,
+      conversationId!,
+      'E2E legacy action complete',
+    );
     const persistedResources = uiResources(persistedMessages);
     expect(persistedResources.map((resource) => resource.uri).sort()).toEqual([
       'ui://e2e/app.html',
@@ -789,7 +814,7 @@ test.describe('MCP Apps full integration', () => {
       conversationId: conversationId!,
       label,
       retryLabel,
-      messageFingerprint: fingerprintMessages(persistedMessages),
+      messages: canonicalize(persistedMessages),
       uiFingerprint: fingerprintUI(persistedMessages),
     });
 
@@ -1044,7 +1069,7 @@ test.describe('MCP Apps full integration', () => {
 
     const token = await getAccessToken(page);
     const persistedMessages = await getMessages(page, token, state.conversationId);
-    expect(fingerprintMessages(persistedMessages)).toBe(state.messageFingerprint);
+    expect(canonicalize(persistedMessages)).toEqual(state.messages);
     expect(fingerprintUI(persistedMessages)).toBe(state.uiFingerprint);
     const persistedText = JSON.stringify(persistedMessages);
     expect(persistedText).toContain(`E2E MCP App result: ${state.label}`);

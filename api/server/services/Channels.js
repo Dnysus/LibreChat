@@ -1,7 +1,10 @@
 const {
   createChannelHandlers,
   verifySlackChannelToken,
+  createSlackAppCheck,
+  decryptCredential,
   createChannelRunHandlers,
+  createChannelProvenance,
   createChannelExecutionAdapter,
   createChannelResponseProjection,
   createChannelResponseRetirement,
@@ -13,21 +16,31 @@ const {
   getSafeErrorMetadata,
   createChannelArtifactReader,
   createChannelArtifactService,
+  createChannelInboundFileService,
+  createOwnedFileWriter,
   createChannelCleanupRuntime,
   createChannelSummaryService,
   createChannelSummaryTraceResolver,
+  createSlackAssistantHandlers,
+  createSlackChannelHomeHandlers,
+  GenerationJobManager,
 } = require('@librechat/api');
 const {
   logger,
   createResponseStorage,
   createChannelFeedbackStorage,
   createChannelSummaryStorage,
+  createSlackAssistantContextStorage,
+  createSlackHomeStorage,
 } = require('@librechat/data-schemas');
 const mongoose = require('mongoose');
 const { getHeldCapabilities } = require('~/server/middleware/roles/capabilities');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
+const backgroundSignIn = require('./BackgroundSignIn');
+const readSlackProfile = require('./SlackProfile');
 const db = require('~/models');
-const { storage, authority, responseCredentials, policy } = require('./ChannelAuthority');
+const { storage, text, authority, responseCredentials, policy } = require('./ChannelAuthority');
+const { channelName, permalink } = require('./SlackWorkspaceAdmin');
 const {
   readBackgroundResponse,
   cancelBackgroundResponse,
@@ -41,6 +54,7 @@ const responseStorage = createResponseStorage(mongoose, {
   getMCPAppMessageBudget: db.getMCPAppMessageBudget,
 });
 const getChannelConfig = policy.config;
+const onUnlink = (userId) => backgroundSignIn.revokeById(userId, 'unlinked');
 
 const handlers = createChannelHandlers({
   db,
@@ -55,12 +69,14 @@ const execution = createChannelExecutionAdapter({
   responseRetirement: createChannelResponseRetirement({
     storage: responseStorage,
     recovery: storage,
+    isCredentialCurrent: responseCredentials.isCurrent,
     retireResponse: retireBackgroundResponse,
   }),
   responseProjection: createChannelResponseProjection({
     storage: responseStorage,
     readResponse: readBackgroundResponse,
     cancelResponse: cancelBackgroundResponse,
+    readJob: (responseId) => GenerationJobManager.getJob(responseId),
   }),
 });
 const artifactReader = createChannelArtifactReader({
@@ -82,22 +98,69 @@ const summary = createChannelSummaryService({
     getMessages: db.getMessages,
   }),
 });
+const assistantContext = createSlackAssistantContextStorage(mongoose);
+const inboundFiles = createChannelInboundFileService({
+  getConfig: policy.runConfig,
+  getAgent: (id) => db.getAgent({ id }),
+  getStrategyFunctions,
+  createFile: createOwnedFileWriter({
+    createFile: db.createFile,
+    isOwnerActive: db.isAgentTriggerPrincipalActive,
+    removeRecord: db.deleteFile,
+  }),
+  deleteFile: db.deleteFile,
+  findFileById: db.findFileById,
+});
 const runs = createChannelRunHandlers({
   interactive: { readInteractiveReview, submitInteractiveReview },
   responseCredential: responseCredentials.provision,
+  retireCredential: responseCredentials.retire,
   artifacts,
+  inboundFiles,
+  assistantContext,
   storage,
+  text,
   guard: handlers.service,
   publicBaseUrl: process.env.DOMAIN_CLIENT || 'http://localhost:3080',
   getLeaseMs: async () => (await getChannelConfig()).leaseMs,
   resolvePrincipal: authority.resolvePrincipal,
+  requireSignIn: backgroundSignIn.requireInChannel,
+  readSlackProfile,
   advance: execution.advance,
   summarize: summary.summarize,
   retireForAuthorityLoss: execution.retireForAuthorityLoss,
+  stampProvenance: createChannelProvenance({
+    stamp: db.stampConvoChannel,
+    channelName,
+    permalink,
+    getLookupMs: async () => (await getChannelConfig()).slackApp?.provenanceTimeoutMs,
+    logError: (metadata) => logger.warn('[Channels] Slack mark failed', metadata),
+  }),
+});
+const assistant = createSlackAssistantHandlers({
+  guard: handlers.service,
+  context: assistantContext,
+  resolvePrincipal: authority.resolvePrincipal,
+  getAgent: (id) => db.getAgent({ id }),
+});
+const home = createSlackChannelHomeHandlers({
+  guard: handlers.service,
+  home: createSlackHomeStorage(mongoose),
+  resolvePrincipal: authority.resolvePrincipal,
+  getAgent: (id) => db.getAgent({ id }),
+  getNativeSessions: async () => (await getChannelConfig()).nativeSessions,
+  publicBaseUrl: process.env.DOMAIN_CLIENT || 'http://localhost:3080',
 });
 const cleanup = createChannelCleanupRuntime({
   storage,
   channels: db,
+  checkApps: createSlackAppCheck({
+    channels: db,
+    decrypt: decryptCredential,
+    verify: verifySlackChannelToken,
+    onError: (error) =>
+      logger.warn('[Channels] Slack app check failed', getSafeErrorMetadata(error)),
+  }),
   resolvePrincipal: authority.resolvePrincipal,
   retireForAuthorityLoss: execution.retireForAuthorityLoss,
   deleteApiKey: db.deleteAgentApiKey,
@@ -110,6 +173,8 @@ const identityHandlers = createChannelIdentityHandlers({
   identity: authority.identity,
   discord: require('./DiscordControl').link,
   personal: require('./DiscordControl').personal,
+  onUnlink,
+  readSlackProfile,
   guard: handlers.service,
   logError: (metadata) => logger.error('[Channels] Link route failed', metadata),
 });
@@ -120,6 +185,7 @@ const registrations = [
 ];
 const linkHandlers = createChannelLinkHandlers({
   registrations,
+  onUnlink,
   links: async () => (await getChannelConfig()).links,
   logError: (metadata) => logger.error('[Channels] Link route failed', metadata),
 });
@@ -144,6 +210,8 @@ module.exports = {
   authorizeChannelResponseKeySource: responseCredentials.authorizeSource,
   ...handlers,
   runs,
+  assistant,
+  home,
   identityHandlers,
   linkHandlers,
   feedbackHandlers: feedback.handlers,

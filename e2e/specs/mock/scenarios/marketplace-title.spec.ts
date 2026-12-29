@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from '../fixtures';
 
 test('@scenario:marketplace-tab-title uses the deployment title on direct Marketplace visits', async ({
   page,
@@ -14,9 +14,9 @@ test('@scenario:marketplace-tab-title uses the deployment title on direct Market
   );
 
   await page.goto('/agents');
-  await expect(page).toHaveTitle('Agent Marketplace | Acme');
+  await expect(page).toHaveTitle('Marketplace | Acme');
 
   appTitle = '';
   await page.goto('/agents/all');
-  await expect(page).toHaveTitle('Agent Marketplace | LibreChat');
+  await expect(page).toHaveTitle('Marketplace | LibreChat');
 });

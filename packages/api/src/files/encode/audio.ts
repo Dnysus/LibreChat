@@ -2,9 +2,10 @@ import { Providers } from '@librechat/agents';
 import { logger } from '@librechat/data-schemas';
 import { isDocumentSupportedProvider } from 'librechat-data-provider';
 import type { IMongoFile } from '@librechat/data-schemas';
-import type { ServerRequest, StrategyFunctions, AudioResult } from '~/types';
-import type { MissingAttachmentHandler } from './utils';
+import type { MissingAttachmentHandler, SentAttachmentHandler } from './utils';
+import type { StrategyFunctions, AudioResult } from '~/types';
 import type { DocumentRecipient } from './document';
+import type { TurnCaller } from '~/agents/scope';
 import {
   getFileStream,
   getAudioFormat,
@@ -32,17 +33,18 @@ import { runGuardedEncode } from './memoryGuard';
  * @returns Promise that resolves to audio and file metadata
  */
 export async function encodeAndFormatAudios(
-  req: ServerRequest,
+  req: TurnCaller,
   files: IMongoFile[],
   params: {
     provider: Providers;
     endpoint?: string;
     recipients?: Iterable<DocumentRecipient>;
     onMissingFile?: MissingAttachmentHandler;
+    onSentFile?: SentAttachmentHandler;
   },
   getStrategyFunctions: (source: string) => StrategyFunctions,
 ): Promise<AudioResult> {
-  const { provider, endpoint, recipients, onMissingFile } = params;
+  const { provider, endpoint, recipients, onMissingFile, onSentFile } = params;
   if (!files?.length) {
     return { audios: [], files: [] };
   }
@@ -155,6 +157,7 @@ export async function encodeAndFormatAudios(
       });
     }
 
+    onSentFile?.(metadata);
     result.files.push(metadata);
   }
 

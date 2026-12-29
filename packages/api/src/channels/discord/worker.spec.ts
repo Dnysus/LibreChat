@@ -1,7 +1,10 @@
 import mongoose from 'mongoose';
+import { Constants } from 'librechat-data-provider';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { MongoMemoryReplSet, MongoMemoryServer } from 'mongodb-memory-server';
 import {
+  createMethods,
+  createModels,
   createDiscordAckMarker,
   createDiscordEffectStorage,
   createDiscordInboxStorage,
@@ -9,12 +12,20 @@ import {
   tenantStorage,
 } from '@librechat/data-schemas';
 import type { DiscordPrivateReply } from './webhook';
+import { InMemoryEventTransport } from '~/stream/implementations/InMemoryEventTransport';
+import { buildToolApprovalPayload } from '~/agents/hitl/__fixtures__/approval';
+import { InMemoryJobStore } from '~/stream/implementations/InMemoryJobStore';
+import { GenerationJobManagerClass } from '~/stream/GenerationJobManager';
 import { createDiscordDeploymentKeys, discordInboxScope } from './keys';
 import { AgentTriggerExecutionError } from '~/agents/triggers/host';
+import { buildPendingAction } from '~/agents/hitl/policy';
+import { createDiscordAskGeneration } from './generation';
 import { encryptCredential } from '~/crypto/credentials';
 import { createDiscordWebhookClient } from './webhook';
 import { createDiscordCommandWorker } from './worker';
 import { createDiscordTelemetry } from './telemetry';
+import { stopGeneration } from '~/agents/stop';
+import copy from './locales/en.json';
 
 jest.mock('@librechat/data-schemas', () => {
   process.env.CREDS_KEY ??= 'ab'.repeat(32);
@@ -304,6 +315,43 @@ describe.each(['standalone', 'replica set'])(
       );
     });
 
+    it.each([false, true])(
+      'tells only the member where to sign in when the run needs it (public %s)',
+      async (visible) => {
+        ask.generation.start.mockRejectedValueOnce(
+          new AgentTriggerExecutionError('private reason', {
+            mode: 'fire',
+            certainty: 'definite',
+            retryable: false,
+            code: 'background_sign_in_required',
+          }),
+        );
+        ask.authorize.mockResolvedValue(owner);
+        const eventId = visible ? '39' : '38';
+        request.mockImplementation(async (_url, init) =>
+          init?.method === 'DELETE'
+            ? new Response(null, { status: 204 })
+            : Response.json({ id: '55' }),
+        );
+        await submit(eventId, 'ask', new Date(), 60000, visible);
+        await scoped(() => mark(applicationId, eventId));
+        /** Jobs of earlier tests may be due too, so only the calls of this one are read. */
+        for (let round = 0; round < 4; round++) await work();
+        const calls = request.mock.calls
+          .filter(([url]) => String(url).includes(`private-${eventId}`))
+          .map(([, init]) => init);
+        expect(calls.map((init) => init?.method)).toEqual(
+          visible ? ['GET', 'DELETE', 'POST'] : ['GET', 'PATCH'],
+        );
+        const reply = JSON.parse(String(calls[calls.length - 1]?.body));
+        expect(reply.content).toContain('Then run /ask again.');
+        expect(reply.components[0].components).toEqual([
+          { type: 2, style: 5, label: 'Sign in', url: 'https://chat.test/background-sign-in' },
+        ]);
+        if (visible) expect(reply.flags).toBe(64);
+      },
+    );
+
     it.each([-60_000, 60_000])(
       'honors a fresh Mongo lease with a worker clock offset of %i ms',
       async (offset) => {
@@ -319,6 +367,127 @@ describe.each(['standalone', 'replica set'])(
           wallOffset = 0;
         }
       },
+    );
+
+    it.each([
+      buildToolApprovalPayload([{ name: 'lookup', arguments: {}, tool_call_id: 'call' }]),
+      { type: 'ask_user_question' as const, question: { question: 'Which city?' } },
+    ])('replaces a delivered $type link after Stop and job cleanup', async (payload) =>
+      scoped(async () => {
+        createModels(db);
+        const methods = createMethods(db);
+        const store = new InMemoryJobStore();
+        const jobs = new GenerationJobManagerClass();
+        jobs.configure({
+          jobStore: store,
+          eventTransport: new InMemoryEventTransport(),
+          isRedis: false,
+        });
+        jobs.initialize();
+        try {
+          const user = { id: new db.Types.ObjectId().toString(), tenantId };
+          const sender = { ...owner, userId: user.id };
+          const conversationId = randomUUID();
+          const responseMessageId = randomUUID();
+          const streamId = conversationId;
+          const event = { type: 'discord.ask', id: '65', occurredAt: Date.now() };
+          const job = await jobs.createJob(streamId, user.id, conversationId, {
+            initialMetadata: {
+              tenantId,
+              endpoint: 'agents',
+              responseMessageId,
+              trigger: { delivery: { event } },
+              userMessage: {
+                messageId: randomUUID(),
+                parentMessageId: String(Constants.NO_PARENT),
+                conversationId,
+                text: 'question',
+              },
+            },
+          });
+          jobs.setContentParts(
+            streamId,
+            [{ type: 'text', text: 'Partial response' }],
+            job.createdAt,
+          );
+          const action = buildPendingAction(payload, {
+            streamId,
+            conversationId,
+            responseMessageId,
+            runId: 'run',
+          });
+          await jobs.approvals.pause(streamId, action);
+          const paused = await jobs.getJob(streamId);
+          if (paused?.status !== 'requires_action') throw new Error('Expected a paused job');
+          const generation = createDiscordAskGeneration({
+            dispatch: jest.fn(),
+            resume: jobs.getResumeState.bind(jobs),
+            stop: jobs.abortJob.bind(jobs),
+            job: jobs.getJob.bind(jobs),
+            message: methods.getMessage,
+          });
+          ask.authorize.mockResolvedValue(sender);
+          ask.generation.start.mockResolvedValue({
+            conversationId,
+            streamId,
+            responseMessageId,
+            generationCreatedAt: job.createdAt,
+            agentId: sender.agentId,
+          });
+          ask.generation.answer.mockImplementation(generation.answer);
+          const edits: string[] = [];
+          request.mockImplementation(async (_url, init) => {
+            if (init?.method === 'PATCH') edits.push(JSON.parse(String(init.body)).content);
+            return Response.json({ id: '55' });
+          });
+          await submit('65', 'ask', new Date(), 60000, false);
+          await mark(applicationId, '65');
+          await work();
+          await work();
+          const link = 'Respond in LibreChat: <https://chat.test/c/' + conversationId + '>';
+          expect(edits).toEqual([link]);
+          const poll = async () => {
+            await db.models.DiscordInbox.collection.updateOne(
+              { eventId: '65' },
+              { $unset: { availableAt: '' } },
+            );
+            await work();
+          };
+          await poll();
+          await expect(
+            stopGeneration(
+              { streamId, user, job: paused },
+              {
+                jobs,
+                messages: methods,
+                getConvo: methods.getConvo,
+                saveConvo: methods.saveConvo,
+                checkpoints: { capture: jest.fn(), remove: jest.fn() },
+                restoreEventProject: jest.fn(),
+                settleEvent: jest.fn(),
+                runs: { abort: jest.fn() },
+                schedules: {
+                  beginScheduledStop: jest.fn(),
+                  acknowledgeScheduledStopPersistence: jest.fn(),
+                  recordScheduleOutcome: jest.fn(),
+                  beginFixedScheduleStop: jest.fn(),
+                  bindFixedScheduleStop: jest.fn(),
+                  acknowledgeFixedScheduleStop: jest.fn(),
+                },
+              },
+            ),
+          ).resolves.toMatchObject({ ok: true, value: { persistenceFailed: false } });
+          await store.deleteJob(streamId, job.createdAt);
+          expect(await jobs.getJob(streamId)).toBeUndefined();
+          expect(
+            await methods.getMessage({ user: user.id, messageId: responseMessageId }),
+          ).toMatchObject({ unfinished: true, metadata: { stopped: true } });
+          await poll();
+          expect(edits).toEqual([link, copy.stoppedAnswer]);
+        } finally {
+          await jobs.destroy();
+        }
+      }),
     );
 
     it('does not count normal generation polls as failed webhook deliveries', async () => {

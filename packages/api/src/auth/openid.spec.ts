@@ -9,6 +9,7 @@ import {
   getOpenIdEmail,
   isOpenIdEmailVerified,
   applyOpenIDProfile,
+  applyGoogleOfflineAuth,
   bindOpenIdEmailAccount,
   getOpenIdIssuer,
   createOpenIDUser,
@@ -1353,15 +1354,69 @@ describe('createOpenIDUser', () => {
     await expect(login).rejects.toThrow(ErrorTypes.AUTH_FAILED);
   });
 
+  it('refuses an invalid address before storing an account', async () => {
+    await expect(firstLogin({ profile: { ...profile, email: 'not-an-email' } })).rejects.toThrow(
+      ErrorTypes.AUTH_FAILED,
+    );
+    expect(await User.countDocuments()).toBe(0);
+  });
+
   it('rethrows other create failures without a second lookup', async () => {
     const findUser = jest.fn(methods.findUser);
 
     const login = firstLogin({
       lookup: { ...getLookup(), findUser },
-      profile: { ...profile, email: 'not-an-email' },
+      createUserIfAbsent: async () => {
+        throw new Error('storage unavailable');
+      },
     });
 
-    await expect(login).rejects.toMatchObject({ name: 'ValidationError' });
+    await expect(login).rejects.toThrow('storage unavailable');
     expect(findUser).not.toHaveBeenCalled();
+  });
+});
+
+describe('applyGoogleOfflineAuth', () => {
+  it('adds offline and consent only for Google with reuse enabled, preserving existing params', () => {
+    const google = applyGoogleOfflineAuth(new URLSearchParams(), {
+      issuer: 'https://accounts.google.com/.well-known/openid-configuration',
+      reuse: true,
+    });
+    expect(google.get('access_type')).toBe('offline');
+    expect(google.get('prompt')).toBe('consent');
+
+    const preserved = applyGoogleOfflineAuth(
+      new URLSearchParams({ access_type: 'online', prompt: 'select_account' }),
+      { issuer: 'https://accounts.google.com', reuse: true },
+    );
+    expect(preserved.get('access_type')).toBe('online');
+    expect(preserved.get('prompt')).toBe('select_account');
+
+    const otherIssuer = applyGoogleOfflineAuth(new URLSearchParams(), {
+      issuer: 'https://accounts.google.com.example.com',
+      reuse: true,
+    });
+    expect(otherIssuer.has('access_type')).toBe(false);
+    expect(otherIssuer.has('prompt')).toBe(false);
+
+    const reuseOff = applyGoogleOfflineAuth(new URLSearchParams(), {
+      issuer: 'https://accounts.google.com',
+      reuse: false,
+    });
+    expect(reuseOff.has('access_type')).toBe(false);
+    expect(reuseOff.has('prompt')).toBe(false);
+
+    expect(applyGoogleOfflineAuth({ session: false })).toEqual({
+      session: false,
+      accessType: 'offline',
+      prompt: 'consent',
+    });
+    expect(
+      applyGoogleOfflineAuth({ session: false, accessType: 'online', prompt: 'select_account' }),
+    ).toEqual({
+      session: false,
+      accessType: 'online',
+      prompt: 'select_account',
+    });
   });
 });

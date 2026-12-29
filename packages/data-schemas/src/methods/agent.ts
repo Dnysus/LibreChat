@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   CacheKeys,
   Constants,
+  FileSources,
   EToolResources,
   isAgentToolResourceKey,
   PermissionBits,
@@ -12,7 +13,14 @@ import {
   isActionTool,
   pruneSubagentReferences,
 } from 'librechat-data-provider';
-import type { QueryFilter, Model, PipelineStage, ProjectionType, Types } from 'mongoose';
+import type {
+  QueryFilter,
+  QueryOptions,
+  Model,
+  PipelineStage,
+  ProjectionType,
+  Types,
+} from 'mongoose';
 import type { AgentSortOption, AgentToolResources } from 'librechat-data-provider';
 import type { IAgent, IAclEntry, IMongoFile, IUser, ActionQuery, CacheStore } from '~/types';
 import type { AuthorOrderRecord, AuthorOversizeRecord } from '~/utils/authorOrder';
@@ -31,13 +39,18 @@ import {
   slicePackedIds,
 } from '~/utils/authorOrder';
 import { evictAuthUserDocsForUsers, isAuthUserDocCacheEnabled } from '~/utils/eviction';
+import { createSkillLease, releaseSkillActivations, untrackInstalls } from './installs';
 import { withCodeEnvironmentReferences } from './codeEnvironment';
 import { OWNER_ACL_PERMISSION_BIT_SUPERSETS } from './aclEntry';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { releaseAgentFavorites } from '~/utils/favorites';
+import { isValidObjectIdString } from '~/utils/objectId';
 import { holdFiles, holdScope } from './fileHolds';
 import { createAgentModel } from '~/models/agent';
 import { filterExistingSkillIds } from './skill';
+import { createListingMethods } from './listing';
+import { endWaitingRuns } from './waitingRuns';
+import { purgeUsage } from './usageScope';
 import logger from '~/config/winston';
 
 const { mcp_delimiter } = Constants;
@@ -304,15 +317,147 @@ export class AgentSortCursorError extends Error {
   }
 }
 
+/**
+ * Every top-level path in `agentSchema` falls into one of four restore groups so a new
+ * schema field cannot silently slip past version restore or leak into `$set`.
+ */
+export const RESTORE_PROTECTED_FIELDS = [
+  '_id',
+  '__v',
+  'id',
+  'versions',
+  'author',
+  'authorName',
+  'updatedBy',
+  'createdAt',
+  'updatedAt',
+  'marketplace',
+  'is_promoted',
+  'access_level',
+  'tenantId',
+  'favoriteCount',
+  'favoriteRaisedAt',
+  /** Follows the secrets, which a version does not contain. */
+  'secret_tools',
+] as const;
+
+export const RESTORE_UNSET_FIELDS = [
+  'actions',
+  'name',
+  'description',
+  'artifacts',
+  'sdk_runtime',
+  'model_parameters',
+  'recursion_limit',
+  'skills',
+  'skills_enabled',
+  'skill_authoring_enabled',
+  'skills_scope',
+  'tool_kwargs',
+  'hide_sequential_outputs',
+  'end_after_tools',
+  'text_only',
+  'allow_parameter_overrides',
+  'allow_caller_instructions',
+  'stateful_code_sessions',
+  'stateful_code_environment',
+  'code_environment_id',
+  'code_workspace_id',
+  'code_additional_workspace_ids',
+  'code_environment_ids',
+  'repositoryInstructions',
+  'git_identity',
+  'instructionsPrompt',
+  'agent_ids',
+  'support_contact',
+  'tool_options',
+  'subagents',
+  'memory_scope',
+  'memory_access',
+] as const;
+
+export const RESTORE_DEFAULT_FIELDS = {
+  edges: [],
+  conversation_starters: [],
+  category: 'general',
+} as const;
+
+export const RESTORE_COMPUTED_FIELDS = [
+  'provider',
+  'model',
+  /** Preserved when omitted from a snapshot so unlinking `instructionsPrompt` keeps stored text. */
+  'instructions',
+  /** Preserved when omitted from a snapshot and across S3 presigned URL refreshes (`updateAgentAvatar`). */
+  'avatar',
+  'tools',
+  'mcpServerNames',
+  'mcpServerGrants',
+  'tool_resources',
+] as const;
+
+function sameS3AvatarObject(left: unknown, right: unknown): boolean {
+  if (left == null || right == null || typeof left !== 'object' || typeof right !== 'object') {
+    return false;
+  }
+  const a = left as { source?: unknown; filepath?: unknown };
+  const b = right as { source?: unknown; filepath?: unknown };
+  if (
+    a.source !== FileSources.s3 ||
+    b.source !== FileSources.s3 ||
+    typeof a.filepath !== 'string' ||
+    typeof b.filepath !== 'string' ||
+    !a.filepath ||
+    !b.filepath
+  ) {
+    return false;
+  }
+  return a.filepath.split(/[?#]/, 1)[0] === b.filepath.split(/[?#]/, 1)[0];
+}
+
+function parseActionRef(entry: unknown): { domain: string; actionId: string } | null {
+  if (typeof entry !== 'string') {
+    return null;
+  }
+  const separator = entry.lastIndexOf(actionDelimiter);
+  if (separator <= 0 || separator + actionDelimiter.length >= entry.length) {
+    return null;
+  }
+  return {
+    domain: entry.slice(0, separator),
+    actionId: entry.slice(separator + actionDelimiter.length),
+  };
+}
+
+function isUnsetEquivalent(value: unknown): boolean {
+  if (value === undefined) {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    return value.length === 0;
+  }
+  if (typeof value === 'object' && value !== null && !(value instanceof Date)) {
+    return Object.keys(value as Record<string, unknown>).length === 0;
+  }
+  return false;
+}
+
 /** Options a caller passes after authorizing a restore against the agent it read. */
 export interface RevertAgentVersionOptions {
   /** Authorized tools; replace the snapshot's, which were never checked for this user. */
   tools?: string[];
+  /** Authorized action refs; HTTP callers pass live, authorized actions from `authorizeAgentRestore`. */
+  actions?: string[];
+  /** Tool options remapped when a live action's domain changed since the snapshot. */
+  tool_options?: IAgent['tool_options'];
   /** Index resolved for `tools`. Derived from the restored tools when omitted. */
   mcpServerNames?: string[];
   mcpServerGrants?: IAgent['mcpServerGrants'];
+  /** File lists cleaned for this user; replace the ones the restore would carry over. */
+  tool_resources?: IAgent['tool_resources'];
   /** The revision the caller authorized against; the restore is refused once it moves. */
   expectedUpdatedAt?: Date;
+  /** Recorded on the version that saves the state the restore replaces. */
+  updatingUserId?: string;
 }
 
 export class AgentRevisionConflictError extends Error {
@@ -320,6 +465,17 @@ export class AgentRevisionConflictError extends Error {
   constructor(message = 'Agent was modified while reverting; reload and try again') {
     super(message);
     this.name = 'AgentRevisionConflictError';
+  }
+}
+
+/** MongoDB codes for a write whose command or resulting document passes the 16 MB limit. */
+const DOCUMENT_TOO_LARGE_CODES: ReadonlySet<number> = new Set([10334, 17280, 17419, 17420]);
+
+export class AgentDocumentTooLargeError extends Error {
+  readonly statusCode = 413;
+  constructor(message = 'Nothing was restored: the agent would pass the database size limit') {
+    super(message);
+    this.name = 'AgentDocumentTooLargeError';
   }
 }
 
@@ -816,7 +972,11 @@ export interface AgentDeps {
   /** Removes all ACL permissions for a resource. Injected from PermissionService. */
   removeAllPermissions: (params: { resourceType: string; resourceId: unknown }) => Promise<void>;
   /** Gets actions. Created by createActionMethods. */
-  getActions: (query: ActionQuery, includeSensitive?: boolean) => Promise<unknown[]>;
+  getActions: (
+    query: ActionQuery,
+    includeSensitive?: boolean,
+    options?: { primary?: boolean },
+  ) => Promise<unknown[]>;
   /** Returns resource IDs solely owned by the given user. From createAclEntryMethods. */
   getSoleOwnedResourceIds: (
     userObjectId: Types.ObjectId,
@@ -848,10 +1008,9 @@ export interface AgentDeps {
 
 /** Plain projection used to discover runnable agent graphs without exposing Mongoose. */
 /** The agent fields a models list reads. */
-export type AgentModelSummary = Pick<
-  IAgent,
-  '_id' | 'id' | 'name' | 'description' | 'provider' | 'author'
-> & { createdAt?: Date };
+export type AgentModelSummary = Pick<IAgent, '_id' | 'id' | 'name' | 'description' | 'provider'> & {
+  createdAt?: Date;
+};
 
 export interface AgentGraphNode {
   id: string;
@@ -866,6 +1025,8 @@ export interface AgentGraphNode {
   skills?: IAgent['skills'];
   skills_enabled?: IAgent['skills_enabled'];
   skills_scope?: IAgent['skills_scope'];
+  /** The tools and servers that use a secret of the agent. */
+  secret_tools?: IAgent['secret_tools'];
 }
 
 export interface AgentGraphAccess {
@@ -1037,59 +1198,30 @@ function operatorsMutateDocument(
   return false;
 }
 
-/**
- * Check if a version already exists in the versions array, excluding timestamp and author fields.
- */
-function isDuplicateVersion(
-  updateData: Record<string, unknown>,
-  currentData: Record<string, unknown>,
-  versions: Record<string, unknown>[],
-  actionsHash: string | null = null,
-): Record<string, unknown> | null {
-  if (!versions || versions.length === 0) {
-    return null;
-  }
+/** Version metadata, which says nothing about the state a version holds. */
+const VERSION_METADATA_FIELDS: readonly string[] = [
+  '_id',
+  'id',
+  'createdAt',
+  'updatedAt',
+  'author',
+  'updatedBy',
+  'created_at',
+  'updated_at',
+  '__v',
+  'versions',
+  'actionsHash',
+];
 
-  const excludeFields = [
-    '_id',
-    'id',
-    'createdAt',
-    'updatedAt',
-    'author',
-    'updatedBy',
-    'created_at',
-    'updated_at',
-    '__v',
-    'versions',
-    'actionsHash',
-  ];
-
-  const {
-    $push: _$push,
-    $pull: _$pull,
-    $addToSet: _$addToSet,
-    $unset,
-    ...directUpdates
-  } = updateData;
-
-  if (Object.keys(directUpdates).length === 0 && !hasOperatorKeys($unset) && !actionsHash) {
-    return null;
-  }
-
-  const wouldBeVersion = { ...currentData, ...directUpdates } as Record<string, unknown>;
-  if (hasOperatorKeys($unset)) {
-    for (const path of Object.keys($unset as Record<string, unknown>)) {
-      deleteDocumentPath(wouldBeVersion, path);
-    }
-  }
-  const lastVersion = versions[versions.length - 1] as Record<string, unknown>;
-
-  if (actionsHash && lastVersion.actionsHash !== actionsHash) {
-    return null;
-  }
-
+/** Whether `version` holds the same state as `wouldBeVersion`, ignoring version metadata. */
+function holdsState(
+  wouldBeVersion: Record<string, unknown>,
+  lastVersion: Record<string, unknown>,
+): boolean {
   const allFields = new Set([...Object.keys(wouldBeVersion), ...Object.keys(lastVersion)]);
-  const importantFields = Array.from(allFields).filter((field) => !excludeFields.includes(field));
+  const importantFields = Array.from(allFields).filter(
+    (field) => !VERSION_METADATA_FIELDS.includes(field),
+  );
 
   let isMatch = true;
   for (const field of importantFields) {
@@ -1183,7 +1315,72 @@ function isDuplicateVersion(
     }
   }
 
-  return isMatch ? lastVersion : null;
+  return isMatch;
+}
+
+/**
+ * Check if a version already exists in the versions array, excluding timestamp and author fields.
+ */
+function isDuplicateVersion(
+  updateData: Record<string, unknown>,
+  currentData: Record<string, unknown>,
+  versions: Record<string, unknown>[],
+  actionsHash: string | null = null,
+): Record<string, unknown> | null {
+  if (!versions || versions.length === 0) {
+    return null;
+  }
+
+  const {
+    $push: _$push,
+    $pull: _$pull,
+    $addToSet: _$addToSet,
+    $unset,
+    ...directUpdates
+  } = updateData;
+
+  if (Object.keys(directUpdates).length === 0 && !hasOperatorKeys($unset) && !actionsHash) {
+    return null;
+  }
+
+  const wouldBeVersion = { ...currentData, ...directUpdates } as Record<string, unknown>;
+  if (hasOperatorKeys($unset)) {
+    for (const path of Object.keys($unset as Record<string, unknown>)) {
+      deleteDocumentPath(wouldBeVersion, path);
+    }
+  }
+  const lastVersion = versions[versions.length - 1] as Record<string, unknown>;
+
+  if (actionsHash && lastVersion.actionsHash !== actionsHash) {
+    return null;
+  }
+
+  return holdsState(wouldBeVersion, lastVersion) ? lastVersion : null;
+}
+
+/** The part of an agent document a version entry holds. */
+function toVersionState(agent: Record<string, unknown>): Record<string, unknown> {
+  const {
+    __v,
+    _id,
+    id: _agentId,
+    versions: _versions,
+    author: _author,
+    marketplace: _marketplace,
+    secret_tools: _secretTools,
+    ...state
+  } = agent;
+  return state;
+}
+
+/** Matches the file lists as read, so a restore cannot drop a file attached after the read. */
+function fileListFilter(toolResources: AgentToolResources | undefined): Record<string, unknown> {
+  return Object.fromEntries(
+    TOOL_RESOURCE_KEYS.map((key) => {
+      const ids = toolResources?.[key]?.file_ids;
+      return [`tool_resources.${key}.file_ids`, ids?.length ? ids : { $in: [null, []] }];
+    }),
+  );
 }
 
 /**
@@ -1236,6 +1433,8 @@ export interface GetAgent {
   (
     searchParameter: QueryFilter<IAgent>,
     projection: ProjectionType<IAgent>,
+    /** `primary` reads from the primary, for a lookup that decides a write. */
+    options?: { primary?: boolean },
   ): Promise<IAgent | null>;
 }
 
@@ -1275,6 +1474,8 @@ export function createAgentMethods(
 ): {
   findAgentIdentity: (agentId: string) => Promise<{ _id: string } | null>;
   getAgent: GetAgent;
+  /** The ids among `ids` of agents that exist, matched on `_id`, in one query. */
+  getExistingAgentIds: (ids: string[]) => Promise<string[]>;
   getAgentName: (
     id: string,
     tenantId?: string,
@@ -1294,10 +1495,9 @@ export function createAgentMethods(
     access?: AgentGraphAccessContext,
   ) => Promise<AgentGraphNode[]>;
   createAgent: (agentData: AgentGrantInput) => Promise<IAgent>;
-  getAgentIdsByMCPServerName: (serverName: string) => Promise<Types.ObjectId[]>;
   getAgentsByMCPServerName: (
     serverName: string,
-  ) => Promise<Array<Pick<IAgent, '_id' | 'author' | 'mcpServerGrants'>>>;
+  ) => Promise<Array<Pick<IAgent, '_id' | 'id' | 'author' | 'mcpServerGrants'>>>;
   getAgentsWithMCPServerNames: () => Promise<
     Array<Pick<IAgent, '_id' | 'author' | 'mcpServerNames' | 'mcpServerGrants'>>
   >;
@@ -1351,6 +1551,10 @@ export function createAgentMethods(
     after?: string | null;
     includeSkillConfig?: boolean;
     includeExecutionConfig?: boolean;
+    /** Adds the id of the runtime an agent is bound to. It is for the server, never for a viewer. */
+    includeRuntime?: boolean;
+    /** Adds attached `actions` refs for internal edit-scoped callers such as `GET /agents/actions`. */
+    includeActions?: boolean;
     sort?: AgentListSortOption;
   }) => Promise<{
     object: string;
@@ -1401,6 +1605,7 @@ export function createAgentMethods(
   }) => Promise<string[]>;
 } {
   const { removeAllPermissions, getActions, getSoleOwnedResourceIds, isExternalSkillId } = deps;
+  const skillLease = createSkillLease(mongoose);
 
   function codeEnvironmentReferences(data: Record<string, unknown>): string[] {
     return [
@@ -1478,7 +1683,8 @@ export function createAgentMethods(
         agentData.skills_enabled = false;
       }
     }
-    const { author: _author, ...versionData } = agentData;
+    /** Identity and the takedown flag are not part of an agent's history. */
+    const { author: _author, _id: _docId, marketplace: _marketplace, ...versionData } = agentData;
     const timestamp = new Date();
     const initialAgentData = {
       ...agentData,
@@ -1534,10 +1740,22 @@ export function createAgentMethods(
   const getAgent: GetAgent = async (
     searchParameter: QueryFilter<IAgent>,
     projection: ProjectionType<IAgent> = { versions: 0 },
+    options?: { primary?: boolean },
   ): Promise<IAgent | null> => {
     const Agent = mongoose.models.Agent as Model<IAgent>;
-    return await Agent.findOne(searchParameter, projection).lean<IAgent>();
+    const query = Agent.findOne(searchParameter, projection);
+    return await (options?.primary ? query.read('primary') : query).lean<IAgent>();
   };
+
+  async function getExistingAgentIds(ids: string[]): Promise<string[]> {
+    const valid = ids.filter(isValidObjectIdString);
+    if (valid.length === 0) {
+      return [];
+    }
+    const Agent = mongoose.models.Agent as Model<IAgent>;
+    const found = await Agent.find({ _id: { $in: valid } }, { _id: 1 }).lean();
+    return found.map((agent) => agent._id.toString());
+  }
 
   /** Storage-neutral display name; user-facing callers supply a viewer to enforce VIEW ACLs. */
   async function getAgentName(
@@ -1643,6 +1861,7 @@ export function createAgentMethods(
         skills: 1,
         skills_enabled: 1,
         skills_scope: 1,
+        secret_tools: 1,
       },
     ).lean<
       Array<
@@ -1660,6 +1879,7 @@ export function createAgentMethods(
           | 'skills'
           | 'skills_enabled'
           | 'skills_scope'
+          | 'secret_tools'
         >
       >
     >();
@@ -1688,6 +1908,7 @@ export function createAgentMethods(
         skills,
         skills_enabled,
         skills_scope,
+        secret_tools,
       }) => ({
         id,
         provider,
@@ -1700,27 +1921,21 @@ export function createAgentMethods(
         ...(skills_enabled != null && { skills_enabled }),
         ...(skills_scope != null && { skills_scope }),
         ...(skills != null && skills.length > 0 && { skills }),
+        ...(secret_tools != null && secret_tools.length > 0 && { secret_tools }),
       }),
     );
   }
 
-  /** Returns the ids of every agent referencing `serverName`, the candidate set
-   *  for agent-mediated MCP access checks. Index-covered by `mcpServerNames`. */
-  async function getAgentIdsByMCPServerName(serverName: string): Promise<Types.ObjectId[]> {
-    const Agent = mongoose.models.Agent as Model<IAgent>;
-    const agents = await Agent.find({ mcpServerNames: serverName }, { _id: 1 }).lean<
-      Array<Pick<IAgent, '_id'>>
-    >();
-    return agents.map((agent) => agent._id);
-  }
-
+  /** Every agent referencing `serverName`, the candidate set for agent-mediated MCP access
+   *  checks. Index-covered by `mcpServerNames`. */
   async function getAgentsByMCPServerName(
     serverName: string,
-  ): Promise<Array<Pick<IAgent, '_id' | 'author' | 'mcpServerGrants'>>> {
+  ): Promise<Array<Pick<IAgent, '_id' | 'id' | 'author' | 'mcpServerGrants'>>> {
     const Agent = createAgentModel(mongoose);
-    return await Agent.find({ mcpServerNames: serverName }, { author: 1, mcpServerGrants: 1 }).lean<
-      Array<Pick<IAgent, '_id' | 'author' | 'mcpServerGrants'>>
-    >();
+    return await Agent.find(
+      { mcpServerNames: serverName },
+      { id: 1, author: 1, mcpServerGrants: 1 },
+    ).lean<Array<Pick<IAgent, '_id' | 'id' | 'author' | 'mcpServerGrants'>>>();
   }
 
   /** Loads only the fields a models list shows, never the unbounded `versions` history. */
@@ -1730,7 +1945,7 @@ export function createAgentMethods(
     const Agent = mongoose.models.Agent as Model<IAgent>;
     return await Agent.find(
       { _id: { $in: agentIds } },
-      { id: 1, name: 1, description: 1, provider: 1, author: 1, createdAt: 1 },
+      { id: 1, name: 1, description: 1, provider: 1, createdAt: 1 },
     ).lean<AgentModelSummary[]>();
   }
 
@@ -1745,6 +1960,21 @@ export function createAgentMethods(
       { mcpServerNames: { $type: 'string' } },
       { author: 1, mcpServerNames: 1, mcpServerGrants: 1 },
     ).lean<Array<Pick<IAgent, '_id' | 'author' | 'mcpServerNames' | 'mcpServerGrants'>>>();
+  }
+
+  /** The hash a version entry records for the metadata of the agent's actions, if it has any. */
+  async function hashAgentActions(agentActions: string[] | undefined): Promise<string | null> {
+    const actionIds = (agentActions ?? [])
+      .map((action) => action.split(actionDelimiter)[1])
+      .filter(Boolean);
+    if (agentActions == null || actionIds.length === 0) {
+      return null;
+    }
+    const actions = await getActions({ actionId: actionIds }, true);
+    return generateActionMetadataHash(
+      agentActions,
+      actions as Array<{ action_id: string; metadata: Record<string, unknown> | null }>,
+    );
   }
 
   /**
@@ -1769,7 +1999,7 @@ export function createAgentMethods(
   ): Promise<IAgent | null> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
     const { updatingUserId = null, forceVersion = false, skipVersioning = false } = options;
-    const mongoOptions = { new: true, upsert: false };
+    const mongoOptions = { returnDocument: 'after', upsert: false } satisfies QueryOptions;
     /** Set when the update would snapshot a version identical to the newest one. The write
      *  still lands; only the `versions` entry is dropped. */
     let suppressedVersionEntry = false;
@@ -1784,7 +2014,8 @@ export function createAgentMethods(
     const currentRevision = (currentAgent as (IAgent & { updatedAt: Date }) | null)?.updatedAt;
     if (currentAgent) {
       const currentObject = currentAgent.toObject() as unknown as Record<string, unknown>;
-      const { __v, _id, id: __id, versions, author: _author, ...versionData } = currentObject;
+      const versions = currentObject.versions;
+      const versionData = toVersionState(currentObject);
       const { $push, $pull, $addToSet, $unset, ...directUpdates } = updateData;
 
       /** Self-heal: drop allowlist ids whose skill no longer exists in the
@@ -1844,30 +2075,10 @@ export function createAgentMethods(
         }
       }
 
-      let actionsHash: string | null = null;
-
-      // Generate actions hash if agent has actions
-      if (currentAgent.actions && currentAgent.actions.length > 0) {
-        const actionIds = currentAgent.actions
-          .map((action: string) => {
-            const parts = action.split(actionDelimiter);
-            return parts[1];
-          })
-          .filter(Boolean);
-
-        if (actionIds.length > 0) {
-          try {
-            const actions = await getActions({ actionId: actionIds }, true);
-
-            actionsHash = await generateActionMetadataHash(
-              currentAgent.actions,
-              actions as Array<{ action_id: string; metadata: Record<string, unknown> | null }>,
-            );
-          } catch (error) {
-            logger.error('Error fetching actions for hash generation:', error);
-          }
-        }
-      }
+      const actionsHash = await hashAgentActions(currentAgent.actions).catch((error) => {
+        logger.error('Error fetching actions for hash generation:', error);
+        return null;
+      });
 
       const shouldCreateVersion =
         !skipVersioning &&
@@ -2097,7 +2308,9 @@ export function createAgentMethods(
     const agent = await updateAgent(
       { id: agent_id, _id: current._id },
       { $addToSet: { tools: tool_resource, [fileIdsPath]: file_id } },
-      { updatingUserId },
+      /** A full snapshot per file grows the document with the square of the file count,
+       *  toward MongoDB's 16 MB limit. */
+      { updatingUserId, skipVersioning: true },
     );
     if (!agent) {
       throw new Error('Agent not found for adding resource file');
@@ -2137,7 +2350,7 @@ export function createAgentMethods(
 
     const updatePullData = { $pullAll: pullAllOps };
     const agentAfterPull = (await Agent.findOneAndUpdate(searchParameter, updatePullData, {
-      new: true,
+      returnDocument: 'after',
     }).lean()) as IAgent | null;
 
     if (!agentAfterPull) {
@@ -2292,6 +2505,14 @@ export function createAgentMethods(
     await Action.deleteMany({ agent_id: { $in: ids }, tenantId });
   }
 
+  /** The secrets of agents that are being deleted, in the agents' own tenant. */
+  async function removeAgentSecrets(ids: string[], tenantId: string | null): Promise<void> {
+    if (!ids.length) return;
+    const { AgentSecret, OwnAgentSecret } = mongoose.models;
+    const query = { agentId: { $in: ids }, tenantId };
+    await Promise.all([AgentSecret.deleteMany(query), OwnAgentSecret.deleteMany(query)]);
+  }
+
   /**
    * Deletes an agent based on the provided search parameter.
    */
@@ -2301,20 +2522,51 @@ export function createAgentMethods(
     const agent = await Agent.findOne(searchParameter);
     if (agent) {
       await removeActionCredentials([agent.id], agent.tenantId ?? null);
+      await removeAgentSecrets([agent.id], agent.tenantId ?? null);
+      /** A marketplace copy lets go of the skills it keeps on before it goes, so a failure keeps it for the retry. */
+      let released: boolean | undefined;
+      try {
+        released = await releaseSkillActivations(skillLease, mongoose, agent.author, [
+          agent._id.toString(),
+        ]);
+      } finally {
+        if (released !== false) {
+          await evictAuthUserDocsForUsers(deps.getCache, [agent.author]);
+        }
+      }
+      /** Keep the agent and its permissions discoverable for retry until cleanup succeeds. */
+      try {
+        /** A listing keeps its versions when its source goes, but can no longer cut new ones. */
+        await createListingMethods(mongoose).detachListingSource({
+          type: ResourceType.AGENT,
+          id: agent._id,
+        });
+        await untrackInstalls(mongoose, ResourceType.AGENT, [agent._id]);
+      } catch {
+        throw new Error('Failed to remove marketplace references');
+      }
       await Agent.deleteOne({ _id: agent._id });
-    }
-    if (agent) {
+      /** One can be saved up to here. A later save finds no agent and takes it back. */
+      await removeAgentSecrets([agent.id], agent.tenantId ?? null);
+      const { id, tenantId } = agent;
+      await endWaitingRuns(mongoose, { agentIds: [id], tenantId }, 'START_DENIED');
+      await purgeUsage(mongoose, 'agent', [agent.id], agent.tenantId ?? null);
       const deletedAgent = agent as unknown as { id: string; tenantId?: string };
-      await Promise.all([
-        removeAllPermissions({
-          resourceType: ResourceType.AGENT,
-          resourceId: agent._id,
-        }),
-        removeAllPermissions({
-          resourceType: ResourceType.REMOTE_AGENT,
-          resourceId: agent._id,
-        }),
-      ]);
+      /* The agent is gone and a repeat cannot find it, so this cannot fail the request. */
+      try {
+        await Promise.all([
+          removeAllPermissions({
+            resourceType: ResourceType.AGENT,
+            resourceId: agent._id,
+          }),
+          removeAllPermissions({
+            resourceType: ResourceType.REMOTE_AGENT,
+            resourceId: agent._id,
+          }),
+        ]);
+      } catch (error) {
+        logger.error('[deleteAgent] Error removing agent permissions', error);
+      }
       try {
         await removeAgentIdsFromEdges(Agent, [deletedAgent.id], deletedAgent.tenantId ?? null);
       } catch (error) {
@@ -2413,8 +2665,29 @@ export function createAgentMethods(
 
       for (const [tenant, ids] of idsByTenant) {
         await removeActionCredentials(ids, tenant);
+        await removeAgentSecrets(ids, tenant);
       }
+      let released: boolean | undefined;
+      try {
+        released = await releaseSkillActivations(
+          skillLease,
+          mongoose,
+          userObjectId,
+          aclResourceIds.map((id) => id.toString()),
+        );
+      } finally {
+        if (released !== false) {
+          await evictAuthUserDocsForUsers(deps.getCache, [userId]);
+        }
+      }
+      await createListingMethods(mongoose).detachListingSources(ResourceType.AGENT, aclResourceIds);
+      await untrackInstalls(mongoose, ResourceType.AGENT, aclResourceIds);
       await Agent.deleteMany({ _id: { $in: agentObjectIds } });
+      for (const [tenantId, agentIds] of idsByTenant) {
+        await removeAgentSecrets(agentIds, tenantId);
+        await endWaitingRuns(mongoose, { agentIds, tenantId }, 'START_DENIED');
+        await purgeUsage(mongoose, 'agent', agentIds, tenantId);
+      }
       /** ACL entries are the retry discovery key for sole-owned agents, so they go last. */
       await AclEntry.deleteMany({
         resourceType: { $in: [ResourceType.AGENT, ResourceType.REMOTE_AGENT] },
@@ -2441,6 +2714,8 @@ export function createAgentMethods(
     after = null,
     includeSkillConfig = false,
     includeExecutionConfig = false,
+    includeRuntime = false,
+    includeActions = false,
     sort: sortInput = 'recent',
   }: {
     accessibleIds?: Array<Types.ObjectId | string> | null;
@@ -2450,6 +2725,10 @@ export function createAgentMethods(
     after?: string | null;
     includeSkillConfig?: boolean;
     includeExecutionConfig?: boolean;
+    /** Adds the id of the runtime an agent is bound to. It is for the server, never for a viewer. */
+    includeRuntime?: boolean;
+    /** Adds attached `actions` refs for internal edit-scoped callers such as `GET /agents/actions`. */
+    includeActions?: boolean;
     sort?: AgentListSortOption;
   }): Promise<{
     object: string;
@@ -2496,6 +2775,15 @@ export function createAgentMethods(
       support_contact: 1,
       is_promoted: 1,
     };
+
+    if (includeRuntime) {
+      projection['sdk_runtime.id'] = 1;
+    }
+
+    if (includeActions) {
+      projection.actions = 1;
+      projection.tools = 1;
+    }
 
     if (includeSkillConfig) {
       projection.skills = 1;
@@ -2566,6 +2854,17 @@ export function createAgentMethods(
       }
       throw new AgentSortCursorError(decoded.kind);
     };
+
+    if (accessibleIds?.length === 0) {
+      const cursor = readCursor();
+      // Let Mongoose report an invalid popular catch-up date as it does for nonempty lists.
+      if (
+        cursor?.readAt === undefined ||
+        !Number.isNaN(new Date(cursor.readAt - FAVORITE_RISE_MARGIN_MS).getTime())
+      ) {
+        return buildEnvelope([], false, null);
+      }
+    }
 
     /**
      * Pages an author-ordered walk from an order held for its length. The order is the agents in
@@ -3298,6 +3597,10 @@ export function createAgentMethods(
   /**
    * Reverts an agent to a specific version in its version history.
    *
+   * The state the restore replaces is saved as a version by the same write, so files attached
+   * since the last save stay recoverable. No entry is added when the newest version already holds
+   * that state, or when the restore changes nothing.
+   *
    * The MCP server index is always rewritten for the restored tools rather than taken from
    * the snapshot: a snapshot may predate the index or name servers its tools no longer use,
    * and agent-scoped MCP access is granted from this index.
@@ -3308,7 +3611,10 @@ export function createAgentMethods(
     options: RevertAgentVersionOptions = {},
   ): Promise<IAgent> {
     const Agent = mongoose.models.Agent as Model<IAgent>;
-    const agent = await Agent.findOne(searchParameter);
+    const agentQuery = Agent.findOne(searchParameter);
+    const agent = await (typeof agentQuery?.read === 'function'
+      ? agentQuery.read('primary')
+      : agentQuery);
     if (!agent) {
       throw new Error('Agent not found');
     }
@@ -3325,11 +3631,20 @@ export function createAgentMethods(
     ) {
       throw new AgentRevisionConflictError();
     }
-    delete revertToVersion._id;
-    delete revertToVersion.id;
-    delete revertToVersion.versions;
-    delete revertToVersion.author;
-    delete revertToVersion.updatedBy;
+    for (const field of RESTORE_PROTECTED_FIELDS) {
+      delete revertToVersion[field];
+    }
+    delete revertToVersion.actionsHash;
+
+    if (!Object.prototype.hasOwnProperty.call(revertToVersion, 'edges')) {
+      revertToVersion.edges = [...RESTORE_DEFAULT_FIELDS.edges];
+    }
+    if (!Object.prototype.hasOwnProperty.call(revertToVersion, 'conversation_starters')) {
+      revertToVersion.conversation_starters = [...RESTORE_DEFAULT_FIELDS.conversation_starters];
+    }
+    if (!Object.prototype.hasOwnProperty.call(revertToVersion, 'category')) {
+      revertToVersion.category = RESTORE_DEFAULT_FIELDS.category;
+    }
 
     /** Version snapshots can predate skill deletions; restoring one verbatim
      *  would resurrect dangling allowlist ids that scope the catalog to
@@ -3353,6 +3668,112 @@ export function createAgentMethods(
     if (options.tools) {
       revertToVersion.tools = options.tools;
     }
+    if (options.tool_options !== undefined) {
+      revertToVersion.tool_options = options.tool_options;
+    }
+    if (options.tool_resources) {
+      revertToVersion.tool_resources = options.tool_resources;
+    }
+
+    const fetchExistingActionIds = async (ids: string[]): Promise<Set<string>> => {
+      if (ids.length === 0) {
+        return new Set();
+      }
+      const found = (await getActions({ agentId: agent.id, actionId: ids }, false, {
+        primary: true,
+      })) as Array<{
+        action_id?: string;
+        agent_id?: string;
+      }>;
+      const existing = new Set<string>();
+      for (const action of found ?? []) {
+        if (
+          typeof action?.action_id === 'string' &&
+          (!action.agent_id || action.agent_id === agent.id)
+        ) {
+          existing.add(action.action_id);
+        }
+      }
+      return existing;
+    };
+
+    let restoredActionEntries: Array<{ ref: string; domain: string; actionId: string }> = [];
+    if (options.actions !== undefined) {
+      revertToVersion.actions = options.actions;
+      const parsed = options.actions
+        .map((ref) => {
+          const parts = parseActionRef(ref);
+          return parts ? { ref, ...parts } : null;
+        })
+        .filter(
+          (entry): entry is { ref: string; domain: string; actionId: string } => entry != null,
+        );
+      if (parsed.length > 0) {
+        const existingIds = await fetchExistingActionIds(parsed.map((entry) => entry.actionId));
+        if (parsed.some((entry) => !existingIds.has(entry.actionId))) {
+          throw new AgentRevisionConflictError();
+        }
+        restoredActionEntries = parsed;
+      }
+    } else if (Array.isArray(revertToVersion.actions) && revertToVersion.actions.length > 0) {
+      const parsed = (revertToVersion.actions as unknown[]).map((ref) => ({
+        ref,
+        parts: parseActionRef(ref),
+      }));
+      const ids = Array.from(
+        new Set(
+          parsed.map((entry) => entry.parts?.actionId).filter((id): id is string => Boolean(id)),
+        ),
+      );
+      const existingIds = await fetchExistingActionIds(ids);
+      const surviving: Array<{ ref: string; domain: string; actionId: string }> = [];
+      const survivingDomains = new Set<string>();
+      const removedDomains = new Set<string>();
+      for (const entry of parsed) {
+        if (entry.parts && existingIds.has(entry.parts.actionId)) {
+          surviving.push({ ref: entry.ref as string, ...entry.parts });
+          survivingDomains.add(entry.parts.domain);
+        } else if (entry.parts) {
+          removedDomains.add(entry.parts.domain);
+        }
+      }
+      revertToVersion.actions = surviving.map((entry) => entry.ref);
+      restoredActionEntries = surviving;
+      if (options.tools === undefined && Array.isArray(revertToVersion.tools)) {
+        if (surviving.length === 0) {
+          revertToVersion.tools = (revertToVersion.tools as string[]).filter(
+            (tool) => !isActionTool(tool),
+          );
+        } else if (removedDomains.size > 0) {
+          const matchesDomainSet = (tool: string, domains: ReadonlySet<string>): boolean => {
+            for (const domain of domains) {
+              const suffix = `${actionDelimiter}${domain}`;
+              if (tool.length > suffix.length && tool.endsWith(suffix)) {
+                return true;
+              }
+            }
+            return false;
+          };
+          revertToVersion.tools = (revertToVersion.tools as string[]).filter((tool) => {
+            if (!isActionTool(tool)) {
+              return true;
+            }
+            return (
+              matchesDomainSet(tool, survivingDomains) && !matchesDomainSet(tool, removedDomains)
+            );
+          });
+        }
+      }
+    } else if (options.tools === undefined) {
+      if (Array.isArray(revertToVersion.tools)) {
+        revertToVersion.tools = (revertToVersion.tools as string[]).filter(
+          (tool) => !isActionTool(tool),
+        );
+      } else if (Array.isArray(agent.tools) && agent.tools.some((tool) => isActionTool(tool))) {
+        revertToVersion.tools = agent.tools.filter((tool) => !isActionTool(tool));
+      }
+    }
+
     const restoredTools = Array.isArray(revertToVersion.tools)
       ? (revertToVersion.tools as string[])
       : (agent.tools ?? []);
@@ -3375,28 +3796,51 @@ export function createAgentMethods(
       revertToVersion.mcpServerGrants = grants;
     }
 
+    if (sameS3AvatarObject(revertToVersion.avatar, agent.avatar)) {
+      revertToVersion.avatar = agent.avatar;
+    }
+
     const unsetOnRestore: Record<string, 1> = {};
-    for (const field of [
-      'sdk_runtime',
-      'code_environment_id',
-      'code_workspace_id',
-      'code_additional_workspace_ids',
-      'code_environment_ids',
-      'repositoryInstructions',
-      'git_identity',
-      'instructionsPrompt',
-      'skills_scope',
-      'skill_authoring_enabled',
-      'text_only',
-    ]) {
+    for (const field of RESTORE_UNSET_FIELDS) {
       if (!Object.prototype.hasOwnProperty.call(revertToVersion, field)) {
         unsetOnRestore[field] = 1;
       }
     }
-    const revertUpdate =
-      Object.keys(unsetOnRestore).length > 0
-        ? { $set: revertToVersion, $unset: unsetOnRestore }
-        : { $set: revertToVersion };
+    const currentObject = agent.toObject() as unknown as Record<string, unknown>;
+    /** Compared with empty objects kept: a version may hold `{}` where the document would drop it. */
+    const comparedObject = agent.toObject({ minimize: false }) as unknown as Record<
+      string,
+      unknown
+    >;
+    const compared = toVersionState(comparedObject);
+    const actionsHash = await hashAgentActions(agent.actions);
+    const history = comparedObject.versions as Record<string, unknown>[];
+    const newest = history[history.length - 1];
+    const isSaved =
+      newest != null &&
+      (!actionsHash || newest.actionsHash === actionsHash) &&
+      holdsState(compared, newest);
+    const written = Object.keys(revertToVersion);
+    const changesNothing =
+      Object.keys(unsetOnRestore).every((field) => isUnsetEquivalent(compared[field])) &&
+      holdsState(Object.fromEntries(written.map((key) => [key, compared[key]])), revertToVersion);
+
+    const revertUpdate: Record<string, unknown> = { $set: revertToVersion };
+    if (Object.keys(unsetOnRestore).length > 0) {
+      revertUpdate.$unset = unsetOnRestore;
+    }
+    if (!isSaved && !changesNothing) {
+      revertUpdate.$push = {
+        versions: {
+          ...toVersionState(currentObject),
+          updatedAt: new Date(),
+          ...(actionsHash && { actionsHash }),
+          ...(options.updatingUserId && {
+            updatedBy: new mongoose.Types.ObjectId(options.updatingUserId),
+          }),
+        },
+      };
+    }
     await holdFiles(
       mongoose,
       toolResourceFileIds(revertToVersion),
@@ -3406,12 +3850,25 @@ export function createAgentMethods(
     const revertedAgent = await withCodeEnvironmentReferences(
       mongoose,
       codeEnvironmentReferences(revertToVersion),
-      async () =>
-        await Agent.findOneAndUpdate(
-          { ...searchParameter, _id: agent._id, updatedAt: originalRevision },
-          revertUpdate,
-          { new: true },
-        ).lean<IAgent>(),
+      async () => {
+        try {
+          return await Agent.findOneAndUpdate(
+            {
+              ...searchParameter,
+              _id: agent._id,
+              updatedAt: originalRevision,
+              ...fileListFilter(agent.tool_resources),
+            },
+            revertUpdate,
+            { returnDocument: 'after' },
+          ).lean<IAgent>();
+        } catch (error) {
+          if (DOCUMENT_TOO_LARGE_CODES.has((error as { code?: number }).code ?? 0)) {
+            throw new AgentDocumentTooLargeError();
+          }
+          throw error;
+        }
+      },
       async (agentAfterRevert, lostEnvironmentId) => {
         if (agentAfterRevert == null) {
           return;
@@ -3427,6 +3884,134 @@ export function createAgentMethods(
     if (!revertedAgent) {
       /** The agent was read above, so a miss is the revision filter refusing a newer write. */
       throw new AgentRevisionConflictError();
+    }
+    if (restoredActionEntries.length > 0) {
+      const rollbackWrite = async (): Promise<boolean> => {
+        const { updatedAt } = revertedAgent as IAgent & { updatedAt: Date };
+        const counter = await Agent.findOne(
+          { _id: revertedAgent._id },
+          { favoriteCount: 1, favoriteRaisedAt: 1 },
+        )
+          .read('primary')
+          .lean();
+        const originalAgent = agent.toObject() as IAgent;
+        const rolledBack = await Agent.replaceOne(
+          {
+            _id: revertedAgent._id,
+            updatedAt,
+            favoriteCount: counter?.favoriteCount ?? { $exists: false },
+            favoriteRaisedAt: counter?.favoriteRaisedAt ?? { $exists: false },
+          },
+          {
+            ...originalAgent,
+            ...(counter?.favoriteCount == null ? {} : { favoriteCount: counter.favoriteCount }),
+            ...(counter?.favoriteRaisedAt == null
+              ? {}
+              : { favoriteRaisedAt: counter.favoriteRaisedAt }),
+          },
+          { timestamps: false },
+        );
+        return rolledBack.matchedCount > 0;
+      };
+
+      const pullUnverifiedActions = async (
+        entries: ReadonlyArray<{ ref: string; domain: string; actionId: string }>,
+      ): Promise<void> => {
+        const lostRefSet = new Set(entries.map((entry) => entry.ref));
+        const maxAttempts = 5;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const current = await Agent.findOne(
+            { _id: revertedAgent._id },
+            { actions: 1, tools: 1, updatedAt: 1 },
+          )
+            .read('primary')
+            .lean<{ actions?: string[]; tools?: string[]; updatedAt?: Date } | null>();
+          if (!current) {
+            return;
+          }
+          const currentActions = Array.isArray(current.actions) ? current.actions : [];
+          const presentLostRefs = currentActions.filter((ref) => lostRefSet.has(ref));
+          if (presentLostRefs.length === 0) {
+            return;
+          }
+          const remainingDomains = new Set<string>();
+          for (const ref of currentActions) {
+            if (lostRefSet.has(ref)) {
+              continue;
+            }
+            const parts = parseActionRef(ref);
+            if (parts) {
+              remainingDomains.add(parts.domain);
+            }
+          }
+          const exclusiveLostDomains = new Set(
+            entries.map((entry) => entry.domain).filter((domain) => !remainingDomains.has(domain)),
+          );
+          const currentTools = Array.isArray(current.tools) ? current.tools : [];
+          const lostTools = currentTools.filter((tool) => {
+            if (!isActionTool(tool)) {
+              return false;
+            }
+            for (const domain of exclusiveLostDomains) {
+              const suffix = `${actionDelimiter}${domain}`;
+              if (tool.length > suffix.length && tool.endsWith(suffix)) {
+                return true;
+              }
+            }
+            return false;
+          });
+          const result = await Agent.updateOne(
+            { _id: revertedAgent._id, updatedAt: current.updatedAt },
+            {
+              $pull: {
+                actions: { $in: presentLostRefs },
+                ...(lostTools.length > 0 ? { tools: { $in: lostTools } } : {}),
+              },
+            },
+          );
+          if (result.matchedCount > 0) {
+            return;
+          }
+        }
+        logger.warn(
+          '[revertAgentVersion] Exhausted retries cleaning up unverified restored actions',
+          {
+            agentId: agent.id,
+          },
+        );
+      };
+
+      let stillExisting: Set<string>;
+      try {
+        stillExisting = await fetchExistingActionIds(
+          restoredActionEntries.map((entry) => entry.actionId),
+        );
+      } catch (lookupError) {
+        try {
+          const restoredOriginal = await rollbackWrite();
+          if (!restoredOriginal) {
+            await pullUnverifiedActions(restoredActionEntries);
+          }
+        } catch (rollbackError) {
+          logger.error(
+            '[revertAgentVersion] Rollback failed after action lookup error',
+            rollbackError,
+          );
+        }
+        throw lookupError;
+      }
+
+      const lostEntries = restoredActionEntries.filter(
+        (entry) => !stillExisting.has(entry.actionId),
+      );
+      if (lostEntries.length > 0) {
+        const restoredOriginal = await rollbackWrite();
+        if (!restoredOriginal) {
+          /** A concurrent writer moved the document; remove only the vanished action refs and their exclusive tools. */
+          await pullUnverifiedActions(lostEntries);
+        }
+        throw new AgentRevisionConflictError();
+      }
     }
     return revertedAgent;
   }
@@ -3473,6 +4058,7 @@ export function createAgentMethods(
   return {
     findAgentIdentity,
     getAgent,
+    getExistingAgentIds,
     getAgentName,
     getAgentVersions,
     getAgentWithVersionCount,
@@ -3480,7 +4066,6 @@ export function createAgentMethods(
     resolveAgentGraphAccess,
     getAgentGraphNodes,
     createAgent,
-    getAgentIdsByMCPServerName,
     getAgentsByMCPServerName,
     getAgentsWithMCPServerNames,
     getAgentModelSummaries,

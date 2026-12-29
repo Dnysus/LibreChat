@@ -1,10 +1,19 @@
+import { Keyv } from 'keyv';
 import express from 'express';
 import request from 'supertest';
 import { EventEmitter } from 'events';
+import type { IUser } from '@librechat/data-schemas';
+import type { ErrorRequestHandler } from 'express';
 import type { MCPReinitializeDependencies } from './connect';
+import { createOpenIDRefreshOwnershipError } from '~/auth/openid/errors';
+import { OboTokenResolutionError, resolveOboToken } from './oauth/obo';
 import { createMCPReinitializeHandler } from './connect';
+import { ErrorController } from '~/middleware/error';
+import { FlowStateManager } from '~/flow/manager';
 
-function setup() {
+type TokenProvider = ReturnType<MCPReinitializeDependencies['createOpenIDSessionTokenProvider']>;
+
+function setup(provider: TokenProvider = async () => null) {
   const reinitialize = jest.fn().mockResolvedValue({
     success: true,
     message: 'Connected',
@@ -15,6 +24,11 @@ function setup() {
   const disconnect = jest.fn().mockResolvedValue(undefined);
   const release = jest.fn();
   const beginRefresh = jest.fn(() => release);
+  const flows = new FlowStateManager<null>(new Keyv(), {
+    ttl: 600_000,
+    ci: true,
+    retainedFailureTypes: ['mcp_oauth'],
+  });
   const dependencies: MCPReinitializeDependencies = {
     oauthHandlingTimeout: 12345,
     getOAuthFlowId: (userId, serverName) => `injected-${userId}-${serverName}`,
@@ -30,11 +44,12 @@ function setup() {
         requiresOAuth: false,
       }),
     }),
+    getFlowManager: () => flows,
     resolveConfigServers: async () => undefined,
     invalidateCachedTools: invalidate,
     db: { findPluginAuthsByKeys: jest.fn().mockResolvedValue([]) },
     getTenantId: () => 'tenant',
-    createOpenIDSessionTokenProvider: () => async () => null,
+    createOpenIDSessionTokenProvider: () => provider,
     reinitMCPServer: reinitialize,
   };
   const app = express();
@@ -43,7 +58,12 @@ function setup() {
     next();
   });
   app.post('/:serverName/reinitialize', createMCPReinitializeHandler(dependencies));
-  return { app, dependencies, reinitialize, invalidate, disconnect, beginRefresh, release };
+  /** The app's error handler, which answers the reauth error with the 401 the client recovers from. */
+  const onError: ErrorRequestHandler = (err, req, res, next) => {
+    ErrorController(err, req, res, next);
+  };
+  app.use(onError);
+  return { app, dependencies, reinitialize, invalidate, disconnect, beginRefresh, release, flows };
 }
 
 const originalSecret = process.env.JWT_SECRET;
@@ -91,6 +111,28 @@ describe('Connect response ownership', () => {
     await request(fixture.app).post('/server/reinitialize').expect(500);
     expect(fixture.release).toHaveBeenCalledTimes(1);
   });
+  it.each([
+    ['ends a cancelled', true, 'FAILED'],
+    ['keeps a waiting', false, 'PENDING'],
+  ])('%s sign-in before the reconnect takes its turn', async (_case, cancelled, status) => {
+    const fixture = setup();
+    const flowId = 'injected-user-server';
+    await fixture.flows.initFlow(flowId, 'mcp_oauth', { state: 'first' });
+    if (cancelled) {
+      const { createdAt } = (await fixture.flows.getFlowState(flowId, 'mcp_oauth'))!;
+      await fixture.flows.cancelFlowIfCurrent(flowId, 'mcp_oauth', createdAt, 'first', {
+        at: Date.now() + 10_000,
+        error: 'cancelled',
+      });
+    }
+    let seen: string | undefined;
+    fixture.reinitialize.mockImplementationOnce(async () => {
+      seen = (await fixture.flows.getFlowState(flowId, 'mcp_oauth'))?.status;
+      return { success: true, message: 'Connected', serverName: 'server', oauthRequired: false };
+    });
+    await request(fixture.app).post('/server/reinitialize').expect(200);
+    expect(seen).toBe(status);
+  });
   it('returns confirmed failure without treating the HTTP 200 as successful Connect', async () => {
     const fixture = setup();
     fixture.reinitialize.mockResolvedValueOnce({
@@ -122,9 +164,80 @@ describe('Connect response ownership', () => {
     expect(response.body.oauthTimeout).toBeGreaterThan(0);
     expect(response.headers['set-cookie']).toBeDefined();
   });
+  it('closes a connection whose server gave no tool list', async () => {
+    const fixture = setup();
+    fixture.reinitialize.mockResolvedValueOnce({
+      success: false,
+      message: 'Failed',
+      serverName: 'server',
+      oauthRequired: false,
+      failureReason: 'credentials_rejected',
+      toolListFailed: true,
+    });
+    const response = await request(fixture.app).post('/server/reinitialize').expect(200);
+    expect(response.body).toMatchObject({
+      success: false,
+      failureReason: 'credentials_rejected',
+    });
+    expect(response.body).not.toHaveProperty('toolListFailed');
+    expect(fixture.disconnect).toHaveBeenCalledTimes(2);
+    expect(fixture.disconnect).toHaveBeenLastCalledWith('user', 'server', { reason: 'lifecycle' });
+  });
+  it('leaves connections alone when connecting itself failed', async () => {
+    const fixture = setup();
+    fixture.reinitialize.mockResolvedValueOnce({
+      success: false,
+      message: 'Failed',
+      serverName: 'server',
+      oauthRequired: false,
+      failureReason: 'initialization_failed',
+    });
+    await request(fixture.app).post('/server/reinitialize').expect(200);
+    expect(fixture.disconnect).toHaveBeenCalledTimes(1);
+  });
   it('sanitizes unexpected failures at the HTTP boundary', async () => {
     const fixture = setup();
     fixture.reinitialize.mockRejectedValueOnce(new Error('secret-token'));
+    const response = await request(fixture.app).post('/server/reinitialize').expect(500);
+    expect(response.body).toEqual({ error: 'Internal server error' });
+  });
+});
+
+describe('Connect with a lapsed OpenID session', () => {
+  /** What an OBO server's connection does: resolve the upstream token through the provider. */
+  function connectWithObo(provider: TokenProvider) {
+    const fixture = setup(provider);
+    fixture.reinitialize.mockImplementationOnce(async ({ upstreamTokenProvider }) => {
+      await resolveOboToken(
+        { id: 'user', provider: 'openid' } as unknown as IUser,
+        { scopes: 'api://downstream/.default' },
+        jest.fn(),
+        upstreamTokenProvider,
+      );
+      return undefined;
+    });
+    return fixture;
+  }
+
+  it('answers 401 so the client refreshes its session and retries', async () => {
+    const fixture = connectWithObo(async () => {
+      throw createOpenIDRefreshOwnershipError('OpenID session tokens are no longer available');
+    });
+    const response = await request(fixture.app).post('/server/reinitialize').expect(401);
+    expect(response.body.error).toBe('invalid_token');
+    expect(JSON.stringify(response.body)).not.toContain('no longer available');
+    expect(fixture.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a temporary session refresh failure a server error', async () => {
+    const fixture = setup();
+    fixture.reinitialize.mockRejectedValueOnce(
+      new OboTokenResolutionError(
+        'session_refresh_failed',
+        'Temporary sign-in session refresh failure.',
+        true,
+      ),
+    );
     const response = await request(fixture.app).post('/server/reinitialize').expect(500);
     expect(response.body).toEqual({ error: 'Internal server error' });
   });

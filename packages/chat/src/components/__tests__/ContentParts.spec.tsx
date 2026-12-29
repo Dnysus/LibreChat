@@ -2158,6 +2158,29 @@ describe('ContentParts: host slots', () => {
     expect(screen.getByTestId(`real-part-${ContentTypes.TEXT}`)).toBeInTheDocument();
   });
 
+  it('draws a row under the latest reply only, once it has settled', () => {
+    const content = [tool('tool-1')];
+    const renderAfter = jest.fn(() => <div data-testid="after" />);
+    const draw = (props: Partial<ContentPartsProps>) => (
+      <ChatContentParts
+        {...baseProps}
+        content={content}
+        isLatestMessage
+        {...props}
+        slots={{ renderAfter }}
+      />
+    );
+    const { rerender } = render(draw({ isSubmitting: true }));
+    expect(screen.queryByTestId('after')).toBeNull();
+    rerender(draw({}));
+    expect(screen.getByTestId('after')).toBeInTheDocument();
+    expect(renderAfter).toHaveBeenLastCalledWith({ content, messageId: 'msg-1' });
+    rerender(draw({ isLatestMessage: false }));
+    expect(screen.queryByTestId('after')).toBeNull();
+    rerender(draw({ isCreatedByUser: true }));
+    expect(screen.queryByTestId('after')).toBeNull();
+  });
+
   it('never asks about subagent files when the host has no query for them', () => {
     mockUseSubagentAttachmentCallsQueries.mockClear();
     render(<ChatContentParts {...baseProps} content={[tool('tool-1')]} />);
@@ -2407,5 +2430,39 @@ describe('ContentParts: settled phases while the tail streams', () => {
 
     expect(renders('Searched the docs')).toBe(before + 1);
     expect(renders('Checked the source')).toBeGreaterThan(1);
+  });
+
+  it('excludes dispatched image-generation tools from hoisted fileRows attachments', () => {
+    jest
+      .mocked(mapAttachments)
+      .mockImplementation(
+        jest.requireActual<typeof import('../../core/attachments')>('../../core/attachments')
+          .mapAttachments,
+      );
+    const image = {
+      filename: 'cat.png',
+      filepath: '/images/cat.png',
+      conversationId: 'conversation-1',
+      messageId: 'msg-1',
+      toolCallId: 'call-disp-img',
+    } as TAttachment;
+    const dispatchedImageCall = {
+      type: ContentTypes.TOOL_CALL,
+      [ContentTypes.TOOL_CALL]: {
+        id: 'call-disp-img',
+        name: 'call_tool',
+        args: '{"name":"image_gen_oai","arguments":"{\\"prompt\\":\\"cat\\"}"}',
+        output: 'done',
+        progress: 1,
+        dispatched: { name: 'image_gen_oai', args: '{"prompt":"cat"}' },
+      },
+    } as unknown as TMessageContentParts;
+
+    try {
+      render(<ContentParts {...baseProps} content={[dispatchedImageCall]} attachments={[image]} />);
+      expect(screen.queryByTestId('attachment-group')).not.toBeInTheDocument();
+    } finally {
+      jest.mocked(mapAttachments).mockImplementation(() => ({}));
+    }
   });
 });

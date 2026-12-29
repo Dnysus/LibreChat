@@ -1,10 +1,11 @@
-import { Constants } from 'librechat-data-provider';
+import { Constants, ErrorTypes } from 'librechat-data-provider';
 import type {
   ScheduleMCPStatus,
   ScheduleMCPOutcome,
   MCPReinitializeFailureReason,
 } from 'librechat-data-provider';
 import {
+  MCPOAuthDeferredError,
   MCPAuthenticationRejectedError,
   MCPOAuthSecretReentryRequiredError,
   isOAuthAuthenticationError,
@@ -12,22 +13,31 @@ import {
 import { OAuthPromptUnattendedError } from '~/mcp/oauth/unattended';
 import { OboTokenResolutionError } from '~/mcp/oauth/obo';
 import { OpenIDReauthRequiredError } from '~/utils/oidc';
+import { IssuerError } from '~/mcp/oauth/issuer';
 
 /** Why a server is not ready, as the outcome it stands for. */
-export type MCPFailure = Pick<ScheduleMCPOutcome, 'detail'> & {
+export type MCPFailure = Pick<ScheduleMCPOutcome, 'detail' | 'signInRefused'> & {
   status: Exclude<ScheduleMCPStatus, 'ready'>;
 };
 
 /** A cause a tool load names without an error. */
-export type MCPLoadReason = MCPReinitializeFailureReason | 'not_configured' | 'not_permitted';
+export type MCPLoadReason =
+  | MCPReinitializeFailureReason
+  | 'not_configured'
+  | 'not_permitted'
+  /** The server's templates need a request value this run does not have. */
+  | 'request_value_missing';
 
 /** What a server failed with: an error, with whether it asked for sign-in, or a named cause. */
 export type MCPFailureCause = { error: unknown; reauth?: boolean } | { reason: MCPLoadReason };
 
 const REASONS: Readonly<Record<MCPLoadReason, MCPFailure['status']>> = {
   oauth_required: 'mcp_reauth_required',
+  sign_in_refused: 'mcp_reauth_required',
+  credentials_rejected: 'mcp_reauth_required',
   missing_custom_user_vars: 'mcp_configuration_missing',
   not_configured: 'mcp_configuration_missing',
+  request_value_missing: 'mcp_configuration_missing',
   not_permitted: 'mcp_permission_denied',
   unreachable: 'mcp_unavailable',
   initialization_failed: 'mcp_unavailable',
@@ -38,13 +48,18 @@ const REASONS: Readonly<Record<MCPLoadReason, MCPFailure['status']>> = {
  * and a run's own tool load both judge through it, so the same server fails the same way.
  */
 export function mcpFailure(cause: MCPFailureCause): MCPFailure {
-  if ('reason' in cause) return { status: REASONS[cause.reason] };
+  if ('reason' in cause) {
+    const status = REASONS[cause.reason];
+    return cause.reason === 'sign_in_refused' ? { status, signInRefused: true } : { status };
+  }
   const { error, reauth } = cause;
   if (error instanceof OboTokenResolutionError && error.reason === 'missing_upstream_provider') {
     return { status: 'mcp_configuration_missing', detail: 'unattended_auth_required' };
   }
+  if (error instanceof IssuerError) return { status: 'mcp_reauth_required', signInRefused: true };
   if (
     reauth === true ||
+    error instanceof MCPOAuthDeferredError ||
     error instanceof OAuthPromptUnattendedError ||
     error instanceof MCPAuthenticationRejectedError ||
     error instanceof OpenIDReauthRequiredError ||
@@ -111,6 +126,7 @@ export function skipUnready(outcome: ScheduleMCPOutcome): ScheduleMCPOutcome {
   return {
     server: outcome.server,
     ...(outcome.agentId != null && { agentId: outcome.agentId }),
+    ...(outcome.signInRefused && { signInRefused: outcome.signInRefused }),
     ...(reason != null && { reason }),
     ...(outcome.recovery != null && { recovery: outcome.recovery }),
     status: outcome.status,
@@ -121,6 +137,8 @@ export function skipUnready(outcome: ScheduleMCPOutcome): ScheduleMCPOutcome {
 /** What one request's tool loads found: why servers failed, and the ones each agent went without. */
 interface Load {
   causes: Map<string, MCPFailure>;
+  /** The last error each server threw, to find the server whose error stopped a load. */
+  errors: Map<string, unknown>;
   outcomes: Map<string, ScheduleMCPOutcome>;
 }
 
@@ -130,7 +148,7 @@ const loads = new WeakMap<object, Load>();
 function loadOf(context: object): Load {
   let load = loads.get(context);
   if (load == null) {
-    load = { causes: new Map(), outcomes: new Map() };
+    load = { causes: new Map(), errors: new Map(), outcomes: new Map() };
     loads.set(context, load);
   }
   return load;
@@ -146,21 +164,31 @@ export function noteMCPLoadFailure(
   cause: MCPFailureCause,
 ): void {
   if (context == null) return;
-  const { causes } = loadOf(context);
+  const { causes, errors } = loadOf(context);
   if (!causes.has(server)) causes.set(server, mcpFailure(cause));
+  if ('error' in cause) errors.set(server, cause.error);
 }
 
-/** Notes a reconnect that gave no tools, by the reason it reports. */
+/**
+ * Notes a reconnect that gave no tools, by the reason it reports. One put off until its templates
+ * have their request values was never tried, so the run lacks configuration; the server is not down.
+ */
 export function noteMCPReinit(
   context: object | null | undefined,
   server: string,
   result:
-    | { availableTools?: object | null; failureReason?: MCPReinitializeFailureReason }
+    | {
+        availableTools?: object | null;
+        failureReason?: MCPReinitializeFailureReason;
+        connectionDeferred?: boolean;
+      }
     | null
     | undefined,
 ): void {
   if (result?.availableTools != null) return;
-  noteMCPLoadFailure(context, server, { reason: result?.failureReason ?? 'initialization_failed' });
+  const fallback =
+    result?.connectionDeferred === true ? 'request_value_missing' : 'initialization_failed';
+  noteMCPLoadFailure(context, server, { reason: result?.failureReason ?? fallback });
 }
 
 /** A server an agent's tool load ended without; `listed` when its catalog loaded but lacked them. */
@@ -199,6 +227,23 @@ export function endMCPLoad(
       ...failure,
     });
   }
+}
+
+/**
+ * Records the server whose error stopped an agent's tool load before `endMCPLoad` was reached.
+ * Agents share one context, so only the server that threw this error is the stopped agent's.
+ */
+export function stopMCPLoad(
+  context: object | null | undefined,
+  agentId: string | undefined,
+  error: unknown,
+): void {
+  const errors = context == null ? undefined : loads.get(context)?.errors;
+  if (errors == null) return;
+  const unloaded: MCPUnloaded[] = [];
+  for (const [server, thrown] of errors)
+    if (thrown === error) unloaded.push({ server, listed: false });
+  endMCPLoad(context, agentId, unloaded);
 }
 
 /** One agent's tool load, as the service loading it reports each server it goes without. */
@@ -279,6 +324,39 @@ export function keepMCPLoad(req: object, outcomes: ScheduleMCPOutcome[]): void {
 /** The servers the request's run went without or was refused for, as its check found them. */
 export function getMCPLoad(req: object): ScheduleMCPOutcome[] | undefined {
   return checked.get(req);
+}
+
+/** The servers whose sign-in was refused, each once. */
+const refusedServers = (outcomes: readonly ScheduleMCPOutcome[] = []): string[] => [
+  ...new Set(outcomes.flatMap(({ server, signInRefused }) => (signInRefused ? [server] : []))),
+];
+
+/** The note on a reply that was written without servers whose sign-in was refused. */
+export function getMCPNote(req: object): { mcpRefused: string[] } | undefined {
+  const servers = refusedServers(getMCPLoad(req));
+  return servers.length > 0 ? { mcpRefused: servers } : undefined;
+}
+
+/** Our own words for the failure below, for clients that cannot localize its type. */
+const SIGN_IN_REFUSED_MESSAGE =
+  'The sign-in for an MCP server that this agent needs was not started because its sign-in provider could not be confirmed.';
+
+/** What the chat shows of a run refused over servers whose sign-in was refused. */
+export interface MCPSignInFailure {
+  type: ErrorTypes.MCP_SIGN_IN_REFUSED;
+  servers: string[];
+}
+
+/** The type and the servers of such a refusal; `undefined` for any other error. */
+export function getMCPSignInFailure(error: unknown): MCPSignInFailure | undefined {
+  const servers = refusedServers(refusedMCP(error));
+  return servers.length > 0 ? { type: ErrorTypes.MCP_SIGN_IN_REFUSED, servers } : undefined;
+}
+
+/** The same as the text of an error row. */
+export function getMCPFailureText(error: unknown): string | undefined {
+  const failure = getMCPSignInFailure(error);
+  return failure && `${SIGN_IN_REFUSED_MESSAGE}\n${JSON.stringify(failure)}`;
 }
 
 /** The servers a refusal names, for the response body's `mcp` field. */

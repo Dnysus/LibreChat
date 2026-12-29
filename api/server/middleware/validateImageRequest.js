@@ -3,20 +3,25 @@ const {
   createImageAuthorizationMiddleware,
   getAppConfigOptionsFromUser,
   getAzureContainerClient,
-  createAzureImageURL,
+  createAzureImageResolver,
   getBasePath,
+  canReadFile,
   isEnabled,
 } = require('@librechat/api');
 const {
   isTrashedImagePath,
   findSession,
+  getAzureFiles,
   getAgent,
+  getAgents,
   getUserById,
   getUserPrincipals,
   hasCapabilityForPrincipals,
   hasPermission,
 } = require('~/models');
+const { getResourcePermissionsMap } = require('~/server/services/PermissionService');
 const { getAppConfig } = require('~/server/services/Config');
+const isBanned = require('~/cache/accountBan');
 
 /**
  * Thin Express adapter for the typed image-authorization service in `@librechat/api`.
@@ -29,11 +34,15 @@ function createValidateImageRequest(config = {}) {
 
   const deps = {
     parseCookies: cookie.parse,
+    isBanned,
     isTrashedImagePath,
-    getStoredImageURL: createAzureImageURL({
+    getAzureImages: createAzureImageResolver({
       env: process.env,
       getContainer: getAzureContainerClient,
     }),
+    canReadFile: (viewer, file) =>
+      canReadFile(viewer, file, { getAgents, getResourcePermissionsMap }),
+    getAzureFiles,
     isOpenIdReuseEnabled: () => isEnabled(process.env.OPENID_REUSE_TOKENS),
     getBasePath,
     findSession,

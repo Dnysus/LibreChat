@@ -39,6 +39,7 @@ function createDeps(): ImageAuthorizationDeps {
         }),
       ),
     isOpenIdReuseEnabled: jest.fn().mockReturnValue(false),
+    isBanned: async () => false,
     getBasePath: jest.fn().mockReturnValue(''),
     findSession: jest.fn().mockResolvedValue({ _id: 'active-session' }),
     getUserById: jest.fn().mockResolvedValue({
@@ -110,6 +111,40 @@ describe('createImageAuthorizationMiddleware', () => {
     next = jest.fn();
   });
 
+  it.each(['blocked', 'deleting', 'unavailable'])(
+    'uses visitor access for a %s owner with a cookie',
+    async (state) => {
+      deps.isBanned = async () => {
+        if (state === 'unavailable') throw new Error('unavailable');
+        return state === 'blocked';
+      };
+      if (state === 'deleting') {
+        deps.getUserById = async () => ({ agentTriggerDeletionStartedAt: new Date() });
+      }
+      deps.isOpenIdReuseEnabled = () => true;
+      jest.mocked(deps.getAgent).mockResolvedValue({ _id: new Types.ObjectId(AGENT_DB_ID) });
+      deps.hasPermission = async (principals) => principals[0]?.principalType === 'public';
+      const app = express();
+      app.use((req, _res, next) => {
+        Object.assign(req, { session: { openidTokens: { refreshToken: 'provider-refresh' } } });
+        next();
+      });
+      app.use(createImageAuthorizationMiddleware({}, deps));
+      app.use((_req, res) => {
+        res.sendStatus(200);
+      });
+      const token = signUser(OWNER_ID);
+      for (const cookie of [
+        `refreshToken=${token}`,
+        `refreshToken=provider-refresh; token_provider=openid; openid_user_id=${token}`,
+      ]) {
+        const owner = await request(app).get(USER_AVATAR_PATH).set('Cookie', cookie);
+        expect(owner.status).toBe(401);
+        await request(app).get(AGENT_PATH).set('Cookie', cookie).expect(200);
+      }
+    },
+  );
+
   it('shares queued owner reads across 20 images and observes later revocation @scenario:burst', async () => {
     const middleware = createImageAuthorizationMiddleware({}, deps);
     const cookie = `refreshToken=${signUser(OWNER_ID)}`;
@@ -168,6 +203,51 @@ describe('createImageAuthorizationMiddleware', () => {
 
     expect(next).toHaveBeenCalledTimes(1);
     expect(deps.findSession).toHaveBeenCalledWith({ userId: VIEWER_ID, refreshToken: token });
+  });
+
+  it('allows the owner path when a reverse proxy strips the deployment base path', async () => {
+    (deps.getBasePath as jest.Mock).mockReturnValue('/chat');
+    const token = signUser(VIEWER_ID);
+    const middleware = createImageAuthorizationMiddleware({}, deps);
+
+    await middleware(
+      createRequest(`/images/${VIEWER_ID}/profile.png`, `refreshToken=${token}`),
+      response,
+      next,
+    );
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(deps.getUserById).toHaveBeenCalledWith(
+      VIEWER_ID,
+      'role tenantId idOnTheSource avatar provider twoFactorEnabled twoFactorEnrolledAt credentialsChangedAt +agentTriggerDeletionStartedAt',
+    );
+  });
+
+  it('denies a different user when a reverse proxy strips the deployment base path', async () => {
+    (deps.getBasePath as jest.Mock).mockReturnValue('/chat');
+    const token = signUser(VIEWER_ID);
+    const middleware = createImageAuthorizationMiddleware({}, deps);
+
+    await middleware(
+      createRequest(`/images/${OWNER_ID}/private.png`, `refreshToken=${token}`),
+      response,
+      next,
+    );
+
+    expect(next).not.toHaveBeenCalled();
+    expect(response.status).toHaveBeenCalledWith(403);
+  });
+
+  it('keeps a trashed image unavailable behind a stripped base path with open links', async () => {
+    (deps.getBasePath as jest.Mock).mockReturnValue('/chat');
+    const path = `/images/${VIEWER_ID}/profile.png`;
+    deps.isTrashedImagePath = async (_id, paths) => paths.includes(path);
+    const middleware = createImageAuthorizationMiddleware({ secureImageLinks: false }, deps);
+
+    await middleware(createRequest(path), response, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(response.sendStatus).toHaveBeenCalledWith(404);
   });
 
   describe('required enrollment and credential retirement', () => {
@@ -408,6 +488,22 @@ describe('createImageAuthorizationMiddleware', () => {
     expect(deps.getImageConfig).not.toHaveBeenCalled();
   });
 
+  it('applies the owner policy even when the query exceeds the image path limit', async () => {
+    deps.getImageConfig = jest.fn().mockResolvedValue({ secureImageLinks: true });
+    deps.isTrashedImagePath = jest.fn().mockResolvedValue(false);
+    const middleware = createImageAuthorizationMiddleware({ secureImageLinks: false }, deps);
+
+    await middleware(
+      createRequest(`/images/${OWNER_ID}/private.png?${'q'.repeat(2049)}`),
+      response,
+      next,
+    );
+
+    expect(next).not.toHaveBeenCalled();
+    expect(response.status).toHaveBeenCalledWith(401);
+    expect(deps.getImageConfig).toHaveBeenCalledTimes(1);
+  });
+
   it('normalizes repeated separators before applying a disabled fallback', async () => {
     deps.getImageConfig = jest.fn().mockResolvedValue({ secureImageLinks: true });
     const middleware = createImageAuthorizationMiddleware({ secureImageLinks: false }, deps);
@@ -435,7 +531,7 @@ describe('createImageAuthorizationMiddleware', () => {
           $in: [AGENT_PATH, `${AGENT_PATH}?manual=false`, `${AGENT_PATH}?manual=true`],
         },
       },
-      { _id: 1 },
+      { _id: 1, 'avatar.filepath': 1 },
     );
     expect(deps.getUserPrincipals).toHaveBeenCalledTimes(1);
     expect(deps.hasCapabilityForPrincipals).toHaveBeenCalledWith(
@@ -499,7 +595,7 @@ describe('createImageAuthorizationMiddleware', () => {
     expect(deps.getUserById).toHaveBeenNthCalledWith(
       1,
       OWNER_ID,
-      'role tenantId idOnTheSource avatar provider twoFactorEnabled twoFactorEnrolledAt credentialsChangedAt',
+      'role tenantId idOnTheSource avatar provider twoFactorEnabled twoFactorEnrolledAt credentialsChangedAt +agentTriggerDeletionStartedAt',
     );
     expect(deps.getUserById).toHaveBeenCalledTimes(2);
   });

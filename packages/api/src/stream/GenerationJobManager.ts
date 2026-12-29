@@ -1,4 +1,4 @@
-import { randomUUID } from 'crypto';
+import { randomUUID, randomBytes } from 'crypto';
 import {
   logger,
   getTenantId,
@@ -34,6 +34,7 @@ import type {
   SerializableJobData,
   GenerationSettlementState,
   CreatedJobData,
+  ChunkFrontier,
   IEventTransport,
   UsageMetadata,
   AbortResult,
@@ -50,13 +51,19 @@ import type {
   EarlyBufferRecoveryFailureReason,
   EarlyBufferRecoveryOutcome,
 } from '../types/earlyBufferRecovery';
+import type {
+  ProviderLease,
+  ProviderLeasePolicy,
+  WorkspaceDispatchLease,
+} from './internal/providerLease';
 import type { ConversationClaim, createConversationClaims } from '../schedules/claim';
-import type { WorkspaceDispatchLease } from './internal/providerLease';
 import type { ErrorTurnSnapshot } from '../conversations/announce';
 import type { RedisFinalizationRecovery } from './redisOutage';
 import type { AgentStartupTelemetry } from '~/agents/startup';
+import type { StepEvent, WrittenArgs } from './internal/args';
 import type { RecoveredSteerPayload } from './SteerRecovery';
 import type { SteerContentView } from './SteeringLifecycle';
+import type { DecisionAuditor } from '~/agents/hitl/audit';
 import type { GenerationJobStore } from '~/app/metrics';
 import type * as t from '~/types';
 import {
@@ -68,6 +75,7 @@ import {
   GenerationAdmissionUnavailableError,
   isPendingActionStale,
   isPendingActionExpired,
+  LOST_JOB_ERROR,
   REAPED_JOB_ERROR,
   SHUTDOWN_JOB_ERROR,
   APPROVAL_EXPIRED_ERROR,
@@ -92,10 +100,11 @@ import {
 import { REDIS_STREAM_INTERRUPTED, isRedisOutage, retryRedisFinalization } from './redisOutage';
 import { claimConversationGeneration, conversationClaimUnavailable } from '../schedules/claim';
 import { isRecoveredSteerPayload, RecoveredSteerPayloadMismatchError } from './SteerRecovery';
+import { endLostProviders, LOST_PROVIDER_SWEEP_MS } from './internal/lostProvider';
+import { getSafeErrorText, getSafeErrorMetadata } from '~/utils/errors';
 import { bindProtectedTelemetry } from '~/protection/telemetry';
 import { projectTerminalEvent } from './terminalProjection';
 import { assertJobStoreV2 } from './jobStoreCapabilities';
-import { getSafeErrorMetadata } from '~/utils/errors';
 import { terminalOutcome } from './terminalOutcome';
 
 /**
@@ -112,13 +121,15 @@ import { synthesizeActivityLabelGapEvents } from '~/agents/activityLabels/wiring
 import { synthesizeReasoningLabelGapEvents } from '~/agents/reasoningLabels';
 import { InMemoryEventTransport } from './implementations/InMemoryEventTransport';
 import { InMemoryJobStore } from './implementations/InMemoryJobStore';
-import { attachAskUserQuestionAnswers, normalizeResumeRunStepIndices } from '~/agents/hitl/resume';
+import { attachResolvedDecisions, normalizeResumeRunStepIndices } from '~/agents/hitl/resume';
 import { ASK_USER_QUESTION_TOOL_NAME } from '~/agents/hitl/askUserQuestionTool';
 import {
   readChunkEmission,
   stampChunkEmission,
   emitChunkWithReceipt,
 } from './internal/chunkPublication';
+import { AttachmentReplay, isAttachmentEvent } from './internal/attachments';
+import { CallArgs, writesArgs, withWrittenArgs } from './internal/args';
 import { resolveCoalesceWindowMs } from './internal/coalescing';
 import {
   REDIS_ABORT_TERMINAL_GRACE_MS,
@@ -130,7 +141,7 @@ import { filterPersistableAbortContent } from './abortContent';
 import { toClientPendingAction } from '~/agents/hitl/policy';
 import { markAbortedCompactionContent } from '~/agents/compaction';
 import { ApprovalLifecycle, pausePersistenceActionId } from './ApprovalLifecycle';
-import { projectPendingMCPOAuthPrompts } from '~/mcp/oauth/resume';
+import { getActionPromptCallId, projectPendingMCPOAuthPrompts } from '~/mcp/oauth/resume';
 import { isPrivateScheduleStream } from '~/schedules/private';
 import { sanitizeJobMetadata, isListedChatJob, partialAssistantFields } from './metadata';
 
@@ -157,6 +168,24 @@ function resumeUserMessage(job: SerializableJobData): SerializableJobData['userM
   const message = job.userMessage;
   if (!job.compact || !message) return message;
   return { messageId: message.messageId, conversationId: message.conversationId, text: '' };
+}
+
+function buildFallbackCreatedEvent(
+  streamId: string,
+  userMessage: NonNullable<SerializableJobData['userMessage']>,
+  turn: SerializableJobData['createdTurn'],
+): t.CreatedEvent {
+  /** A compaction names the message it summarizes up to, which is mostly an agent's reply. */
+  const author =
+    turn?.compact === true
+      ? { isCreatedByUser: userMessage.isCreatedByUser === true }
+      : { sender: 'User', isCreatedByUser: true };
+  return {
+    created: true,
+    message: { ...userMessage, ...author },
+    streamId,
+    ...(turn && { turn }),
+  };
 }
 
 /** Current agents SDK releases serialize tool failures into one of these
@@ -577,12 +606,13 @@ function isCoalescableDeltaEvent(eventType: string | undefined): boolean {
 }
 
 /**
- * Deltas a client appends to text it already holds, and that every emitter folds into the
- * run's content before emitting. Run-step deltas are left out: OAuth and action prompts emit
- * them without folding, so a content snapshot cannot be assumed to hold one.
+ * Whether a delta appends to text or tool arguments a client already holds, so that a content
+ * snapshot covering it holds that part and delivering it as well would double it.
  */
-function isAppendedTextDelta(eventType: string | undefined): boolean {
-  return eventType === 'on_message_delta' || eventType === 'on_reasoning_delta';
+function isAppendedDelta(event: StepEvent): boolean {
+  return (
+    event.event === 'on_message_delta' || event.event === 'on_reasoning_delta' || writesArgs(event)
+  );
 }
 
 function getReplayStepId(event: t.ServerSentEvent): unknown {
@@ -591,7 +621,9 @@ function getReplayStepId(event: t.ServerSentEvent): unknown {
   }
 
   if (event.event === 'on_run_step' || event.event === 'on_run_step_delta') {
-    return 'id' in event.data ? event.data.id : undefined;
+    const stepId = 'id' in event.data ? event.data.id : undefined;
+    const actionCallId = getActionPromptCallId(event);
+    return actionCallId == null ? stepId : `${stepId}:${actionCallId}`;
   }
 
   if (event.event === 'on_run_step_completed') {
@@ -656,11 +688,10 @@ function isOAuthReplayEvent(event: t.ServerSentEvent): boolean {
     if (delta == null || typeof delta !== 'object') {
       return false;
     }
-    if (!('tool_calls' in delta) || !hasOAuthToolCall(delta.tool_calls)) {
-      return false;
-    }
-
-    return true;
+    return (
+      ('tool_calls' in delta && hasOAuthToolCall(delta.tool_calls)) ||
+      getActionPromptCallId(event) != null
+    );
   }
 
   if (event.event === 'on_run_step_completed') {
@@ -723,6 +754,12 @@ export type ApprovalExpiredHandler = (
   streamId: string,
   job: SerializableJobData,
 ) => void | Promise<void>;
+
+/** Saves on the paused reply why its approval ended. It may be called more than once for a job. */
+export type ExpiryReasonWriter = (job: SerializableJobData) => Promise<void>;
+
+/** Ends a run whose process died, the way its kind ends. */
+export type LostRunHandler = (job: t.GenerationJob) => Promise<void>;
 
 export type TerminalHostActionHandler = (
   streamId: string,
@@ -918,6 +955,10 @@ interface RuntimeJobState {
    * consumed it. Non-resume attachments are redirected to the resume path,
    * which reconstructs the discarded output from durable/snapshot state. */
   earlyEventBufferOverflowed?: true;
+  /** The run has sent something the buffer cannot give a later subscriber: an event published
+   * past it, or one an earlier attachment already took out of it. An initial attachment from
+   * then on is served a snapshot, since live events alone would miss how the reply began. */
+  earlyReplayIncomplete?: true;
   earlyBufferOverflow?: EarlyBufferOverflowState;
   earlyEventSequencePromises: Array<Promise<void | number>>;
   /** Initial subscribers eligible to receive the local pre-attachment replay. */
@@ -940,6 +981,16 @@ interface RuntimeJobState {
   outstandingCoalescedReceipts?: number;
   hasSubscriber: boolean;
   everHadSubscriber: boolean;
+  /** Attachments this replica has sent for the run, for readers who join after them. */
+  attachments: AttachmentReplay;
+  /** What the unfinished tool calls this replica streams have written so far. */
+  callArgs: CallArgs;
+  /** False while other replicas may have sent attachments that only the durable log holds. */
+  attachmentsComplete: boolean;
+  /** Set once this replica has registered the run's content. */
+  contentRegistered?: boolean;
+  /** The latest review pause this replica published for this runtime. */
+  localPausedActionId?: string;
   /** Ordered, non-blocking durable subscriber lifecycle writes. */
   subscriberStateWrite?: Promise<unknown>;
   /** Whether this runtime's local subscriber group is represented durably. */
@@ -968,6 +1019,8 @@ interface PreparedSubscription {
   deferDeliveryUntilActivated: boolean;
   /** Only suppress created when the resume snapshot included its authoritative metadata. */
   createdEventCovered?: boolean;
+  /** Transport sequence read before the subscription; a resume needs nothing below it. */
+  startSequence?: number;
 }
 
 type DeferredDelivery =
@@ -1020,11 +1073,12 @@ class GenerationJobManagerClass {
   private ownedJobs = new Map<string, number>();
 
   /**
-   * This manager's identity on published chunks, with a count of everything it has emitted.
-   * A resume on the replica that hosts a run copies the run's content at a known count, and
-   * the pair lets it recognise its own deltas up to that count when Pub/Sub hands them back.
+   * This manager's identity on emitted chunks, with a count of everything it has emitted.
+   * A resume knows the count its content snapshot reaches, from the hosting manager or from
+   * the durable log, and the pair lets it recognise deltas up to that count when Pub/Sub
+   * delivers them as well. Short because every logged delta carries it.
    */
-  private readonly emitterId = randomUUID();
+  private readonly emitterId = randomBytes(6).toString('base64url');
   private emissionOrdinal = 0;
 
   /** Serializes replay-event read/modify/write updates per stream. */
@@ -1061,6 +1115,9 @@ class GenerationJobManagerClass {
   private terminalErrorPublicationSuppressions = new WeakSet<TerminalJobClaim>();
 
   private cleanupInterval: NodeJS.Timeout | null = null;
+
+  /** The latest periodic cleanup while it runs. Never rejects: its failure is already logged. */
+  private cleanupRun: Promise<void> | null = null;
 
   /** Generation-scoped retirement callbacks must not outlive the configured
    * store/transport pair that created them. */
@@ -1105,6 +1162,11 @@ class GenerationJobManagerClass {
   private recordFixedDrain?: (job: SerializableJobData, paused?: true) => Promise<void | boolean>;
   private conversationClaims?: ConversationClaims;
   private generationFence?: Pick<GenerationFenceStorage, 'advance'>;
+  private providerLease: false | (ProviderLeasePolicy & { startWithinMs?: number }) =
+    DEFAULT_REDIS_GENERATION_LEASE;
+
+  private recoverAfterMs: number = DEFAULT_REDIS_GENERATION_LEASE.recoverAfterMs;
+  private startWithinMs: number | undefined = DEFAULT_REDIS_GENERATION_LEASE.startWithinMs;
 
   private retireCompaction?: (job: SerializableJobData) => Promise<void>;
 
@@ -1115,7 +1177,12 @@ class GenerationJobManagerClass {
   /** Optional host hook; the generic stream runtime does not know what external
    * durable work (scheduled chats, webhooks, etc.) a generation represents. */
   private approvalExpiredHandler: ApprovalExpiredHandler | undefined;
+  private expiryReasonWriter: ExpiryReasonWriter | undefined;
   private terminalHostActionHandler: TerminalHostActionHandler | undefined;
+  private lostRunHandler: LostRunHandler | undefined;
+  private lostRunInterval: NodeJS.Timeout | null = null;
+  /** The look for lost runs while it runs. Never rejects: its caller hears of a failure. */
+  private lostRunSweep: Promise<void> | null = null;
 
   constructor(options?: GenerationJobManagerOptions) {
     const jobStore =
@@ -1185,14 +1252,40 @@ class GenerationJobManagerClass {
     this.jobStore.initialize();
 
     this.cleanupInterval = setInterval(() => {
-      this.cleanup();
+      const run = this.cleanup()
+        .catch((err) => {
+          logger.error(`[GenerationJobManager] Cleanup error: ${getSafeErrorText(err)}`);
+        })
+        .finally(() => {
+          if (this.cleanupRun === run) {
+            this.cleanupRun = null;
+          }
+        });
+      this.cleanupRun = run;
     }, 60000);
 
     if (this.cleanupInterval.unref) {
       this.cleanupInterval.unref();
     }
 
+    if (this._isRedis) {
+      this.lostRunInterval = setInterval(() => {
+        this.endLostRuns().catch((error) =>
+          logger.error(
+            '[GenerationJobManager] Could not look for runs whose process is gone',
+            getSafeErrorMetadata(error),
+          ),
+        );
+      }, LOST_PROVIDER_SWEEP_MS);
+      this.lostRunInterval.unref?.();
+    }
+
     logger.debug('[GenerationJobManager] Initialized');
+  }
+
+  private stopLostRunSweep(): void {
+    if (this.lostRunInterval) clearInterval(this.lostRunInterval);
+    this.lostRunInterval = null;
   }
 
   /**
@@ -1216,9 +1309,14 @@ class GenerationJobManagerClass {
     cleanupOnComplete?: boolean;
     maxRuntimeReconcileAttempts?: number;
     generationFence?: Pick<GenerationFenceStorage, 'advance'>;
+    /** The sign of life of every run on Redis; `false` starts runs without one. */
+    providerLease?:
+      | false
+      | (ProviderLeasePolicy & { recoverAfterMs?: number; startWithinMs?: number });
     conversationClaims?: ConversationClaims;
     retireCompaction?: (job: SerializableJobData) => Promise<void>;
     recordFixedDrain?: (job: SerializableJobData, paused?: true) => Promise<void | boolean>;
+    auditDecision?: DecisionAuditor;
   }): void {
     const attempts = streamRuntimeReconcileAttemptsSchema.parse(
       services.maxRuntimeReconcileAttempts,
@@ -1232,6 +1330,7 @@ class GenerationJobManagerClass {
       );
       clearInterval(this.cleanupInterval);
       this.cleanupInterval = null;
+      this.stopLostRunSweep();
 
       const replacedJobStore = this.jobStore;
       const replacedEventTransport = this.eventTransport;
@@ -1278,11 +1377,19 @@ class GenerationJobManagerClass {
     this.setCompactionRetirement(services.retireCompaction);
     this.recordFixedDrain = services.recordFixedDrain;
     this.bindStaleGenerationHandler();
-    this._approvals = this.createApprovalLifecycle(this.jobStore);
+    this._approvals = this.createApprovalLifecycle(this.jobStore, services.auditDecision);
     this._steering = new SteeringLifecycle(this.jobStore);
     this.eventTransport = services.eventTransport;
     this._isRedis = services.isRedis ?? false;
     this.generationFence = services.generationFence;
+    this.providerLease = services.providerLease ?? DEFAULT_REDIS_GENERATION_LEASE;
+    this.recoverAfterMs =
+      (services.providerLease && services.providerLease.recoverAfterMs) ||
+      DEFAULT_REDIS_GENERATION_LEASE.recoverAfterMs;
+    const lease = this.providerLease;
+    this.startWithinMs = lease
+      ? (lease.startWithinMs ?? DEFAULT_REDIS_GENERATION_LEASE.startWithinMs)
+      : undefined;
     this.conversationClaims = services.conversationClaims;
     /** Coalescing needs BOTH configured services to actually batch: the flush
      * capabilities are how implementations advertise it. A custom transport
@@ -1331,6 +1438,11 @@ class GenerationJobManagerClass {
     this.approvalExpiredHandler = handler;
   }
 
+  /** Installs what saves the reason of an expired approval before any stream ends with it. */
+  setExpiryReasonWriter(writer?: ExpiryReasonWriter): void {
+    this.expiryReasonWriter = writer;
+  }
+
   /**
    * Installs the account admission check, which `createJob` runs before it creates any durable
    * state. The caller supplies it, keeping the stream package storage-free.
@@ -1368,6 +1480,52 @@ class GenerationJobManagerClass {
     this.jobStore.setCompactionRetirement?.(handler);
   }
 
+  setLostRunHandler(handler?: LostRunHandler): void {
+    this.lostRunHandler = handler;
+  }
+
+  /** Finds the runs whose process died and ends each of them once, on one server. */
+  async endLostRuns(): Promise<void> {
+    const store = this.jobStore;
+    const { findLostProviders, claimLostProvider, releaseLostProvider } = store;
+    if (!this._isRedis || !findLostProviders || !claimLostProvider || !releaseLostProvider) return;
+    if (this.lostRunSweep || this.shuttingDown) return;
+    const sweep = endLostProviders({
+      store: {
+        findLostProviders: findLostProviders.bind(store),
+        claimLostProvider: claimLostProvider.bind(store),
+        releaseLostProvider: async (lost, epoch) =>
+          (await releaseLostProvider.call(store, lost, epoch)) &&
+          (await this.eventTransport.recordProviderDrain?.(
+            lost.streamId,
+            lost.createdAt,
+            lost.provider,
+          )) !== false,
+        getJob: (streamId) => store.getJob(streamId),
+      },
+      fence: this.generationFence,
+      afterMs: this.recoverAfterMs,
+      startWithinMs: this.startWithinMs,
+      stopping: () => this.shuttingDown,
+      end: ({ streamId, createdAt, provider }) => this.endLostRun(streamId, createdAt, provider),
+    });
+    this.lostRunSweep = sweep.catch(() => undefined);
+    try {
+      await sweep;
+    } finally {
+      this.lostRunSweep = null;
+    }
+  }
+
+  private async endLostRun(streamId: string, createdAt: number, provider: string): Promise<void> {
+    const job = await this.getJob(streamId);
+    if (job?.createdAt !== createdAt) return;
+    if (this.lostRunHandler) return this.lostRunHandler(job);
+    await this.completeJob(streamId, LOST_JOB_ERROR, createdAt, {
+      expectedProviderExecutionId: provider,
+    });
+  }
+
   /** Installs a durable, generation-fenced terminal lifecycle adapter. */
   setTerminalHostActionHandler(handler?: TerminalHostActionHandler): void {
     this.terminalHostActionHandler = handler;
@@ -1401,8 +1559,12 @@ class GenerationJobManagerClass {
     setGenerationJobsInFlight(store, this.ownedJobs.size);
   }
 
-  private createApprovalLifecycle(store: IJobStoreV2): ApprovalLifecycle {
+  private createApprovalLifecycle(
+    store: IJobStoreV2,
+    auditDecision?: DecisionAuditor,
+  ): ApprovalLifecycle {
     return new ApprovalLifecycle(store, {
+      auditDecision,
       hasProviderDrain: (streamId, createdAt, provider) =>
         this.hasProviderDrainReceipt(streamId, createdAt, provider),
       revokePausedWrites: async (job, epoch) =>
@@ -1414,7 +1576,13 @@ class GenerationJobManagerClass {
           },
           epoch,
         )) ?? false,
-      onPaused: (streamId, createdAt) => this.releaseJobOwnership(streamId, createdAt),
+      onPaused: (streamId, createdAt, actionId) => {
+        this.releaseJobOwnership(streamId, createdAt);
+        const runtime = this.runtimeState.get(streamId);
+        if (runtime?.createdAt === createdAt) {
+          runtime.localPausedActionId = actionId;
+        }
+      },
       onResumed: async (streamId, createdAt, fenced) => {
         this.acquireResumedJobOwnership(streamId, createdAt);
         const runtime = this.runtimeState.get(streamId);
@@ -1430,6 +1598,7 @@ class GenerationJobManagerClass {
         void this.registerPreemptSubscription(streamId, runtime);
       },
       onExpired: (streamId, createdAt) => this.releaseJobOwnership(streamId, createdAt),
+      lapse: (streamId, actionId, createdAt) => this.expireApproval(streamId, actionId, createdAt),
       onPausePersistenceFailed: (streamId, createdAt, error, drainedSteers) =>
         this.finishTimedOutPausePersistence(streamId, createdAt, error, drainedSteers, true),
     });
@@ -3356,6 +3525,9 @@ class GenerationJobManagerClass {
       inFlightSnapshotEmissions: new Map(),
       hasSubscriber: false,
       everHadSubscriber: jobData.firstSubscriberAttachedAt != null,
+      attachments: new AttachmentReplay(),
+      callArgs: new CallArgs(),
+      attachmentsComplete: true,
       subscriberStateAttached: false,
       subscriberLeaseId: randomUUID(),
       attachmentGeneration: 0,
@@ -3529,6 +3701,13 @@ class GenerationJobManagerClass {
         conversationId: jobData.conversationId,
         checkpointNamespace: jobData.checkpointNamespace,
         responseCheckpointConfigJSON: jobData.responseCheckpointConfigJSON,
+        preview: jobData.preview,
+        previewLength: jobData.previewLength,
+        previewActivity: jobData.previewActivity,
+        previewTasks: jobData.previewTasks,
+        a2aAnswers: jobData.a2aAnswers,
+        runTicketId: jobData.runTicketId,
+        writesChat: jobData.writesChat,
         generationProtocolVersion: jobData.generationProtocolVersion,
         earlyBufferOverflow: jobData.earlyBufferOverflow,
         userMessage: jobData.userMessage,
@@ -3538,6 +3717,7 @@ class GenerationJobManagerClass {
         eventProject: jobData.eventProject,
         ephemeralRun: jobData.ephemeralRun,
         codeApprovalMode: jobData.codeApprovalMode,
+        codeApprovalModeSentAt: jobData.codeApprovalModeSentAt,
         userSubmittedPaths: jobData.userSubmittedPaths,
         userSubmittedMessageFieldPaths: jobData.userSubmittedMessageFieldPaths,
         sender: jobData.sender,
@@ -3582,6 +3762,7 @@ class GenerationJobManagerClass {
         invokedSkills: jobData.invokedSkills,
         activityPhaseSnapshot: jobData.activityPhaseSnapshot,
         compactionSemanticIndex: jobData.compactionSemanticIndex,
+        turnContextPin: jobData.turnContextPin,
         contextMeta: jobData.contextMeta,
         // Surface the owning replica's seal capability so the steer route can
         // honour it instead of probing its own (possibly older) SDK.
@@ -3606,6 +3787,7 @@ class GenerationJobManagerClass {
         // Surface the pending review so status/resume routes built on the
         // facade can render the prompt for a `requires_action` job.
         pendingAction: jobData.pendingAction,
+        a2aPausedTasks: jobData.a2aPausedTasks,
         resolvedAskUserQuestions: jobData.resolvedAskUserQuestions,
       },
       readyPromise: runtime.readyPromise,
@@ -3706,6 +3888,9 @@ class GenerationJobManagerClass {
       inFlightSnapshotEmissions: new Map(),
       hasSubscriber: false,
       everHadSubscriber: false,
+      attachments: new AttachmentReplay(),
+      callArgs: new CallArgs(),
+      attachmentsComplete: !this._isRedis,
       subscriberStateAttached: false,
       subscriberLeaseId: randomUUID(),
       attachmentGeneration: 0,
@@ -3811,7 +3996,7 @@ class GenerationJobManagerClass {
   getJobTerminalOutcome(job: t.GenerationJob): Agents.TerminalOutcome | undefined {
     return terminalOutcome(
       job.status,
-      { ...job.metadata, createdAt: job.createdAt },
+      { ...job.metadata, createdAt: job.createdAt, completedAt: job.completedAt },
       job.finalEvent,
     );
   }
@@ -4454,6 +4639,7 @@ class GenerationJobManagerClass {
     if (job == null) return undefined;
     return {
       createdAt: job.createdAt,
+      completedAt: job.completedAt,
       status: job.status,
       terminalPersistencePending: job.terminalPersistencePending,
     };
@@ -5115,6 +5301,8 @@ class GenerationJobManagerClass {
         if (!retainTerminalHostEvidence) {
           this.jobStore.clearContentState(streamId, createdAt);
           this.runStepBuffers?.delete(streamId);
+          runtime.attachments = new AttachmentReplay();
+          runtime.callArgs = new CallArgs();
         }
         this.replayEventWriteQueues.delete(streamId);
         this.tokenUsageWriteQueues.delete(streamId);
@@ -5292,6 +5480,8 @@ class GenerationJobManagerClass {
       beforePublish?: (result: AbortResult) => void | Promise<void>;
       /** The external protocol owns terminal publication and releases this exact drained proof. */
       retainTerminalPersistence?: true;
+      /** Nobody stopped it: the run ends as failed, with the same final event. */
+      failed?: boolean;
       /** Epoch observed by the authenticated route. Without this fence, a
        * same-stream replacement between authorization and the manager read
        * could be stopped by a stale request intended for its predecessor. */
@@ -5397,6 +5587,7 @@ class GenerationJobManagerClass {
       };
     }
 
+    const terminalStatus = options?.failed ? 'error' : 'aborted';
     const abortableStatus = jobData.status;
     const expectedStatus = options?.expectedActiveStatus;
     if (
@@ -5491,7 +5682,7 @@ class GenerationJobManagerClass {
       }
       drainedSteers = await this.jobStore.transitionStatusAndDrainSteers(streamId, {
         from: transitionFrom,
-        to: 'aborted',
+        to: terminalStatus,
         expectCreatedAt: jobData.createdAt,
         ...(provider && { expectProviderExecutionId: provider }),
         ...(expectedActionId != null && { expectActionId: expectedActionId }),
@@ -5587,12 +5778,14 @@ class GenerationJobManagerClass {
         conversationId: jobData.conversationId,
       }),
       ...(jobData.userId != null && { userId: jobData.userId }),
-      status: 'aborted',
+      status: terminalStatus,
       persistencePending: true,
       ...(externalPersistence && { terminalPersistenceOwner: 'external' as const }),
       drainedSteers: Object.freeze([...drainedSteers]),
     });
     this.terminalClaimRuntimes.set(terminalClaim, runtime ?? null);
+    /* The final event already says that it failed. */
+    if (options?.failed) this.terminalErrorPublicationSuppressions.add(terminalClaim);
 
     try {
       const pendingSteers = drainedSteers.map(toPendingSteer);
@@ -5703,7 +5896,9 @@ class GenerationJobManagerClass {
       const abortFinalEvent: t.ServerSentEvent = {
         final: true,
         // Don't include conversation for early aborts - it doesn't exist in DB
-        conversation: isEarlyAbort ? null : { conversationId: jobData.conversationId },
+        conversation: isEarlyAbort
+          ? null
+          : { conversationId: jobData.conversationId, title: 'New Chat' },
         title: 'New Chat',
         requestMessage: jobData.userMessage
           ? {
@@ -5712,6 +5907,8 @@ class GenerationJobManagerClass {
               conversationId: jobData.conversationId,
               text: jobData.userMessage.text ?? '',
               quotes: jobData.userMessage.quotes,
+              pluginContext: jobData.userMessage.pluginContext,
+              imageEdit: jobData.userMessage.imageEdit,
               privacyRevision: jobData.userMessage.privacyRevision,
               isCreatedByUser: true,
               ...(jobData.userMessage.trigger != null && { trigger: jobData.userMessage.trigger }),
@@ -5888,6 +6085,22 @@ class GenerationJobManagerClass {
     ) {
       recordGenerationStreamSubscription(this.storeLabel, subscriptionType, 'error');
       return null;
+    }
+
+    if (
+      options?.onInitialReplay &&
+      !options.skipBufferReplay &&
+      runtime.earlyReplayIncomplete === true &&
+      runtime.earlyEventBufferOverflowed !== true &&
+      (jobData?.status === 'running' || jobData?.status === 'requires_action')
+    ) {
+      /** Read in the same tick as this attachment would join `earlyReplayHandlers`, so a buffer
+       * that is still to be drained is replayed below and one that is gone is not waited for. */
+      return this.attachWithSnapshot(streamId, onChunk, onDone, onError, {
+        ...options,
+        expectedCreatedAt: options.expectedCreatedAt ?? runtime.createdAt,
+        onInitialReplay: options.onInitialReplay,
+      });
     }
 
     let subscriptionActive = true;
@@ -6119,6 +6332,7 @@ class GenerationJobManagerClass {
         // sync establish the exact frontier, otherwise the new subscriber sees it twice.
         deferSequenceDelivery,
         captureSequenceFrontier: needsDurableInitialReplay,
+        ...(prepared?.startSequence != null && { startSequence: prepared.startSequence }),
       },
     );
     const synchronizeReorderBuffer = (replayedNextSeq?: number): void | Promise<void> =>
@@ -6242,6 +6456,17 @@ class GenerationJobManagerClass {
     }
 
     if (initialReplayUnavailable) {
+      if (options?.onInitialReplay) {
+        // Check after SUBSCRIBE so a prompt or chunk published during attachment cannot be missed.
+        // This replica has no local replay; recover inline from durable state on this connection
+        // instead of dropping the initial SSE request and forcing a client reconnect.
+        subscription.unsubscribe();
+        return this.attachWithSnapshot(streamId, onChunk, onDone, onError, {
+          ...options,
+          expectedCreatedAt: options.expectedCreatedAt ?? runtime.createdAt,
+          onInitialReplay: options.onInitialReplay,
+        });
+      }
       // Check after SUBSCRIBE so a prompt published during attachment cannot be missed.
       // This replica has no local replay; resume reconstructs the durable prefix before live data.
       queueError(TERMINAL_PUBLICATION_RECONNECT_ERROR);
@@ -6371,15 +6596,11 @@ class GenerationJobManagerClass {
           logger.debug(
             `[GenerationJobManager] Cross-replica subscribe: emitting created event from metadata for ${streamId}`,
           );
-          const fallbackCreatedEvent: t.ServerSentEvent = {
-            created: true,
-            message: {
-              ...jobData.userMessage,
-              sender: 'User',
-              isCreatedByUser: true,
-            },
+          const fallbackCreatedEvent = buildFallbackCreatedEvent(
             streamId,
-          };
+            jobData.userMessage,
+            jobData.createdTurn,
+          );
           for (const replayHandler of runtime.earlyReplayHandlers) {
             replayHandler(fallbackCreatedEvent);
           }
@@ -6520,6 +6741,12 @@ class GenerationJobManagerClass {
         // `aborted` so a late subscriber still needs the stored terminal error.
         if (runtime.errorEvent || terminalJob.error) {
           const errorToSend = runtime.errorEvent ?? terminalJob.error;
+          if (
+            terminalJob.error === APPROVAL_EXPIRED_ERROR &&
+            terminalJob.terminalHostActionPending === true
+          ) {
+            await this.saveExpiryReason(terminalJob);
+          }
           if (errorToSend) {
             logger.debug(
               `[GenerationJobManager] Sending stored error to late subscriber: ${streamId}`,
@@ -6593,6 +6820,40 @@ class GenerationJobManagerClass {
     });
   }
 
+  /** Serves an initial attachment that has no local replay from a snapshot, on its own connection. */
+  private async attachWithSnapshot(
+    streamId: string,
+    onChunk: t.ChunkHandler,
+    onDone: t.DoneHandler | undefined,
+    onError: t.ErrorHandler | undefined,
+    options: Pick<t.SubscribeOptions, 'signal' | 'expectedCreatedAt'> &
+      Required<Pick<t.SubscribeOptions, 'onInitialReplay'>>,
+  ): Promise<t.StreamSubscription | null> {
+    const { signal, expectedCreatedAt, onInitialReplay } = options;
+    if (signal?.aborted || this.shuttingDown) {
+      recordGenerationStreamSubscription(this.storeLabel, 'initial', 'error');
+      return null;
+    }
+    const replay = await this.subscribeWithResumeInternal(
+      streamId,
+      onChunk,
+      onDone,
+      onError,
+      { signal, expectedCreatedAt },
+      { includeCreated: true },
+    );
+    if (signal?.aborted || this.shuttingDown) {
+      replay.subscription?.unsubscribe();
+      return null;
+    }
+    try {
+      return onInitialReplay(replay);
+    } catch (err) {
+      replay.subscription?.unsubscribe();
+      throw err;
+    }
+  }
+
   /**
    * Wait until every buffered publication has an authoritative Redis sequence before replay.
    * Replaying while a publication is unresolved can deliver the local copy and then deliver the
@@ -6608,6 +6869,9 @@ class GenerationJobManagerClass {
   }
 
   private resetEarlyEventBuffer(runtime: RuntimeJobState): void {
+    if (runtime.earlyEventBuffer.length > 0) {
+      runtime.earlyReplayIncomplete = true;
+    }
     runtime.earlyEventBuffer = [];
     runtime.earlyEventSequencePromises = [];
     runtime.earlyEventBufferBytes = 0;
@@ -6820,15 +7084,11 @@ class GenerationJobManagerClass {
             jobData?.createdEventEmitted === true &&
             jobData.userMessage
           ) {
-            const fallbackCreatedEvent: t.ServerSentEvent = {
-              created: true,
-              message: {
-                ...jobData.userMessage,
-                sender: 'User',
-                isCreatedByUser: true,
-              },
+            const fallbackCreatedEvent = buildFallbackCreatedEvent(
               streamId,
-            };
+              jobData.userMessage,
+              jobData.createdTurn,
+            );
             for (const replayHandler of runtime.earlyReplayHandlers) {
               replayHandler(fallbackCreatedEvent);
             }
@@ -6964,6 +7224,17 @@ class GenerationJobManagerClass {
     onError?: t.ErrorHandler,
     options?: Pick<t.SubscribeOptions, 'signal' | 'expectedCreatedAt'>,
   ): Promise<t.SubscribeWithResumeResult> {
+    return this.subscribeWithResumeInternal(streamId, onChunk, onDone, onError, options);
+  }
+
+  private async subscribeWithResumeInternal(
+    streamId: string,
+    onChunk: t.ChunkHandler,
+    onDone?: t.DoneHandler,
+    onError?: t.ErrorHandler,
+    options?: Pick<t.SubscribeOptions, 'signal' | 'expectedCreatedAt'>,
+    internal?: { includeCreated?: boolean },
+  ): Promise<t.SubscribeWithResumeResult> {
     if (options?.signal?.aborted) {
       recordGenerationStreamSubscription(this.storeLabel, 'resume', 'error');
       return { subscription: null, resumeState: null, pendingEvents: [] };
@@ -7063,8 +7334,13 @@ class GenerationJobManagerClass {
       sequence: number;
     }> = [];
     let snapshotFrontier = 0;
-    /** This manager's emission count when a hosted run's content was copied for a Redis client. */
-    let localFrontier: number | undefined;
+    /** The appended deltas the snapshot a Redis client receives already holds. */
+    let deltaFrontier: ChunkFrontier | undefined;
+    /** What the snapshot's unfinished calls have written, read at the same point as the content. */
+    let writtenArgs: WrittenArgs | undefined;
+    /** What the run sent before this reader joined; a live frame it covers is not delivered. */
+    let attachments: AttachmentReplay | undefined;
+    let startSequence: number | undefined;
     let snapshotClassified = this._isRedis;
     const classifyEmission = (event: t.ServerSentEvent, sequence: number): void => {
       if (sequence <= snapshotFrontier) {
@@ -7175,6 +7451,7 @@ class GenerationJobManagerClass {
 
           snapshotFrontier = candidateFrontier;
           resumeState = candidateState ? structuredClone(candidateState) : null;
+          writtenArgs = runtime.callArgs.written;
           jobData = candidateJob;
           for (const [, emission] of preSnapshotEmissions) {
             seenEmissionEvents.add(emission.event);
@@ -7185,10 +7462,12 @@ class GenerationJobManagerClass {
           }
           unclassifiedEmissions.length = 0;
           snapshotClassified = true;
+          attachments = runtime.attachments.copy();
           break;
         }
       } else {
-        [resumeState, jobData] = await Promise.all([
+        [startSequence, resumeState, jobData] = await Promise.all([
+          this.readStartSequence(streamId),
           this.getResumeState(streamId, options?.expectedCreatedAt, {
             durableOnly: pendingOverflow != null,
             onCreatedSnapshot: recordCreatedSnapshot,
@@ -7198,6 +7477,7 @@ class GenerationJobManagerClass {
           }),
           this.jobStore.getJob(streamId),
         ]);
+        writtenArgs = recoveryContentSnapshot?.writtenArgs;
       }
 
       if (pendingOverflow != null && recoveryStartedAt != null) {
@@ -7318,13 +7598,20 @@ class GenerationJobManagerClass {
         resumeState ? 'found' : 'missing',
       );
 
+      let suppressLiveCreated = false;
       const forwardLiveChunk = (event: t.ServerSentEvent): void => {
+        if (suppressLiveCreated && 'created' in event) {
+          return;
+        }
         if (capturedEventSet.has(event) || snapshotCoveredEventSet.has(event)) {
           return;
         }
-        if (localFrontier != null && isAppendedTextDelta((event as { event?: string }).event)) {
+        if (attachments?.covers(event)) {
+          return;
+        }
+        if (deltaFrontier != null && 'event' in event && isAppendedDelta(event)) {
           const emission = readChunkEmission(event);
-          if (emission?.[0] === this.emitterId && emission[1] <= localFrontier) {
+          if (emission != null && emission[1] <= (deltaFrontier.get(emission[0]) ?? 0)) {
             return;
           }
         }
@@ -7345,6 +7632,7 @@ class GenerationJobManagerClass {
           jobData,
           deferDeliveryUntilActivated: true,
           createdEventCovered,
+          startSequence,
         },
       );
       if (pendingEvents.length > 0) {
@@ -7387,6 +7675,15 @@ class GenerationJobManagerClass {
            fenced read so a missed publication still hydrates skills in the sync. */
         resumeState.userMessage = resumeUserMessage(liveJob);
       }
+      const createdEvent =
+        internal?.includeCreated === true &&
+        liveJob.createdEventEmitted === true &&
+        liveJob.userMessage != null
+          ? buildFallbackCreatedEvent(streamId, liveJob.userMessage, liveJob.createdTurn)
+          : undefined;
+      if (createdEvent != null) {
+        suppressLiveCreated = true;
+      }
       const liveOverflow = liveJob.earlyBufferOverflow;
       if (liveOverflow != null) {
         runtime.earlyBufferOverflow = liveOverflow;
@@ -7403,7 +7700,14 @@ class GenerationJobManagerClass {
            * that window: retire the paused attachment and rebuild its snapshot
            * through the durable-only recovery path now reflected in `runtime`. */
           cancelResumeSubscription();
-          return this.subscribeWithResume(streamId, onChunk, onDone, onError, options);
+          return this.subscribeWithResumeInternal(
+            streamId,
+            onChunk,
+            onDone,
+            onError,
+            options,
+            internal,
+          );
         }
       }
 
@@ -7417,15 +7721,20 @@ class GenerationJobManagerClass {
        * content is exact at the count. The copy, the count and the run steps are all local,
        * so the sync frame waits on no further read.
        */
-      if (this._isRedis && resumeState != null && pendingOverflow == null && liveOverflow == null) {
+      const remotePause = this.isRemotePause(liveJob);
+      if (
+        this._isRedis &&
+        !remotePause &&
+        resumeState != null &&
+        pendingOverflow == null &&
+        liveOverflow == null
+      ) {
         const frontier = this.emissionOrdinal;
         const content = this.jobStore.copyHostContent?.(streamId, runtime.createdAt);
         if (content != null) {
-          localFrontier = frontier;
-          resumeState.aggregatedContent = attachAskUserQuestionAnswers(
-            content,
-            liveJob.resolvedAskUserQuestions ?? [],
-          );
+          deltaFrontier = new Map([[this.emitterId, frontier]]);
+          writtenArgs = runtime.callArgs.written;
+          resumeState.aggregatedContent = attachResolvedDecisions(content, liveJob);
           resumeState.runSteps = this.withBufferedRunSteps(
             streamId,
             runtime.createdAt,
@@ -7464,15 +7773,14 @@ class GenerationJobManagerClass {
        *  needs the fresh content view first pays for it, the other reuses it.
        *  Both reconcile the same snapshot→subscribe window, so re-reading per
        *  feature would bill two round trips for one question. */
-      let freshContent: t.ServerSentEvent[] | undefined;
-      let freshContentRead = false;
+      let freshContent: Awaited<ReturnType<IJobStore['getContentParts']>> | undefined;
       const readFreshContent = async (): Promise<unknown[] | undefined> => {
-        if (!freshContentRead) {
-          freshContentRead = true;
-          const contentResult = await this.jobStore.getContentParts(streamId, liveJob?.createdAt);
-          freshContent = contentResult?.content as t.ServerSentEvent[] | undefined;
+        if (freshContent === undefined) {
+          freshContent = await (remotePause
+            ? this.jobStore.getContentParts(streamId, liveJob.createdAt, { durableOnly: true })
+            : this.jobStore.getContentParts(streamId, liveJob.createdAt));
         }
-        return freshContent as unknown[] | undefined;
+        return freshContent?.content;
       };
       if (resumeState != null && jobActive) {
         const snapshotSteers = resumeState.pendingSteers ?? [];
@@ -7497,9 +7805,37 @@ class GenerationJobManagerClass {
         // be accepted+applied wholly between the initial XRANGE and queue
         // reads, leaving both snapshots empty while its pub/sub event also
         // predates the subscription.
-        const content = await readFreshContent();
+        const [content, freshRunSteps] = await Promise.all([
+          readFreshContent(),
+          this._isRedis && deltaFrontier == null
+            ? this.jobStore.getRunSteps(
+                streamId,
+                liveJob.createdAt,
+                remotePause ? { durableOnly: true } : undefined,
+              )
+            : undefined,
+        ]);
         if (options?.signal?.aborted || this.detachSubscriptionDuringShutdown(subscription)) {
           return cancelResumeSubscription();
+        }
+        /**
+         * On any other replica the first snapshot was read from the durable log before the
+         * subscription existed, so a delta in between is in neither, and one whose frame is
+         * still crossing the cluster bus is in both. This read follows the subscription and
+         * says which deltas it holds: send it instead, and skip only those on delivery. A log
+         * without stamps, from an owner that predates them, keeps the first snapshot.
+         */
+        if (freshRunSteps != null && freshContent?.frontier != null) {
+          deltaFrontier = freshContent.frontier;
+          writtenArgs = freshContent.writtenArgs;
+          resumeState.aggregatedContent = attachResolvedDecisions(freshContent.content, liveJob);
+          resumeState.runSteps = this.withBufferedRunSteps(
+            streamId,
+            runtime.createdAt,
+            freshRunSteps,
+            freshContent.content,
+            remotePause,
+          );
         }
         const freshUnresolved = omitAlreadyAppliedSteers(
           liveUnresolved,
@@ -7603,6 +7939,23 @@ class GenerationJobManagerClass {
         }
       }
 
+      if (this._isRedis && resumeState != null) {
+        attachments = await this.readAttachments(
+          streamId,
+          runtime,
+          freshContent ?? recoveryContentSnapshot,
+        );
+        if (options?.signal?.aborted || this.detachSubscriptionDuringShutdown(subscription)) {
+          return cancelResumeSubscription();
+        }
+      }
+      if (attachments != null && resumeState != null) {
+        pendingEvents.unshift(...attachments.events);
+      }
+      if (writtenArgs != null && resumeState?.aggregatedContent != null) {
+        resumeState.aggregatedContent = withWrittenArgs(resumeState.aggregatedContent, writtenArgs);
+      }
+
       // Reconciliation is complete. Events that arrive after this point already belong to the
       // paused transport subscription and must remain there for activation rather than being
       // appended to a pending-events array the caller may already be serializing.
@@ -7636,7 +7989,12 @@ class GenerationJobManagerClass {
           snapshotCoveredEventSet.clear();
         },
       };
-      return { subscription: resumeSubscription, resumeState, pendingEvents };
+      return {
+        subscription: resumeSubscription,
+        resumeState,
+        pendingEvents,
+        ...(createdEvent && { createdEvent }),
+      };
     } catch (err) {
       removeCaptureHandler();
       subscription?.unsubscribe();
@@ -7692,6 +8050,30 @@ class GenerationJobManagerClass {
   }
 
   /**
+   * The attachments a run has sent, read after the reader's subscription so that none falls in
+   * between. A snapshot rebuilt from the durable log already carries them. A snapshot of this
+   * replica's own content does not: they are the ones it sent, plus the log's when the run was
+   * hosted elsewhere before it paused, which takes one read per takeover.
+   */
+  private async readAttachments(
+    streamId: string,
+    runtime: RuntimeJobState,
+    snapshot: Awaited<ReturnType<IJobStore['getContentParts']>> | undefined,
+  ): Promise<AttachmentReplay> {
+    if (snapshot?.attachments != null) {
+      return new AttachmentReplay(snapshot.attachments);
+    }
+    if (snapshot != null && !runtime.attachmentsComplete) {
+      const log = await this.jobStore.getContentParts(streamId, runtime.createdAt, {
+        durableOnly: true,
+      });
+      runtime.attachments.restore(log?.attachments ?? []);
+      runtime.attachmentsComplete = true;
+    }
+    return runtime.attachments.copy();
+  }
+
+  /**
    * Emit a chunk event to all subscribers.
    * Uses runtime state check for performance (avoids async job store lookup per token).
    *
@@ -7721,6 +8103,11 @@ class GenerationJobManagerClass {
      *  resolved successfully and made that retry unreachable, leaving the
      *  flag absent after a transient write failure. */
     await this.jobStore.updateJob(streamId, { activityLabels: true }, expectedCreatedAt);
+  }
+
+  /** Whether a client is connected to this generation now, on any replica. */
+  hasActiveSubscriber(streamId: string, expectedCreatedAt: number): Promise<boolean> {
+    return this.jobStore.hasActiveSubscriber(streamId, expectedCreatedAt, Date.now());
   }
 
   /** Publish a durable non-streaming control event from any API replica.
@@ -7789,6 +8176,9 @@ class GenerationJobManagerClass {
     const sequence = ++runtime.emissionSequence;
     /** Counted in the same synchronous step as the caller's fold into the run's content. */
     const ordinal = ++this.emissionOrdinal;
+    if ('event' in event) {
+      runtime.callArgs.observe(event);
+    }
     if (this._isRedis) {
       stampChunkEmission(event, [this.emitterId, ordinal]);
     }
@@ -7890,6 +8280,9 @@ class GenerationJobManagerClass {
         return;
       }
     }
+    if (isAttachmentEvent(event)) {
+      runtime.attachments.add(event);
+    }
     markSnapshotReady();
 
     // Retain run-step identity independently of the live graph. Paused in-memory
@@ -7949,9 +8342,18 @@ class GenerationJobManagerClass {
       if (eventType && eventData !== undefined) {
         runtime.durableEventSequence += 1;
         // Store in format expected by aggregateContent: { event, data }
+        const logged = { event: eventType, data: eventData };
+        /** Lets a resume on any replica tell which of these its log snapshot holds. */
+        const emission =
+          isAppendedDelta(logged) || isAttachmentEvent(logged)
+            ? readChunkEmission(event)
+            : undefined;
+        if (emission != null) {
+          stampChunkEmission(logged, emission);
+        }
         const appendPromise = this.jobStore.appendChunk(
           streamId,
-          { event: eventType, data: eventData },
+          logged,
           runtime.createdAt,
           options?.deliveredSteer,
           coalescableDelta ? { coalesce: true } : undefined,
@@ -8030,6 +8432,9 @@ class GenerationJobManagerClass {
 
     const detached = !runtime.hasSubscriber;
     const buffered = detached && (await this.bufferEarlyEvent(streamId, runtime, event));
+    if (!buffered) {
+      runtime.earlyReplayIncomplete = true;
+    }
     if (detached && !this._isRedis) {
       if (runtime.startupTelemetry) {
         this.recordStartupEvent(runtime, event);
@@ -9041,7 +9446,10 @@ class GenerationJobManagerClass {
         conversationId: message.conversationId,
         text: message.text,
         quotes: message.quotes,
+        pluginContext: message.pluginContext,
         privacyRevision: message.privacyRevision,
+        /** A turn paused for approval applies the same image area when it resumes. */
+        ...(message.imageEdit != null && { imageEdit: message.imageEdit }),
         // Persist the turn's uploaded files so a HITL resume sources them from the job
         // (this authoritative writer), not a user DB row whose save can still be racing
         // the approval prompt.
@@ -9059,7 +9467,9 @@ class GenerationJobManagerClass {
           }),
         // The server put it on the message it emitted; a resumed stream's row needs it too.
         ...(extra.trigger != null && { trigger: extra.trigger }),
+        ...(event.turn?.compact === true && { isCreatedByUser: message.isCreatedByUser === true }),
       },
+      createdTurn: event.turn,
     };
 
     if (message.conversationId) {
@@ -9186,6 +9596,46 @@ class GenerationJobManagerClass {
         );
         if (owner) owner.retryDrain = undefined;
         return marked;
+      } catch (error) {
+        if (owner && !isPrivateScheduleStream(streamId)) {
+          if (this._isRedis && !terminalPersistencePending && isRedisOutage(error)) {
+            owner.retryDrain ??= async () => {
+              try {
+                const current = await this.jobStore.getJob(streamId);
+                /* A run that another server took over meanwhile is ended there, with its answer. */
+                if (
+                  current?.createdAt === expectedCreatedAt &&
+                  current.providerExecutionId === providerExecutionId &&
+                  current.providerLeaseRevoked !== providerExecutionId &&
+                  current.status === 'running'
+                ) {
+                  if (
+                    current.preserveForScheduleReconcile === true &&
+                    current.scheduleOutcome == null
+                  ) {
+                    await this.updateMetadata(
+                      streamId,
+                      {
+                        scheduleOutcome: 'interrupted',
+                        scheduleOutcomeError: 'Generation interrupted',
+                      },
+                      expectedCreatedAt,
+                    );
+                  }
+                  await this.completeJob(streamId, 'Generation interrupted', expectedCreatedAt, {
+                    expectedProviderExecutionId: providerExecutionId,
+                  });
+                }
+                return await drain();
+              } finally {
+                owner.drain = undefined;
+              }
+            };
+          } else {
+            owner.retryDrain = undefined;
+          }
+        }
+        throw error;
       } finally {
         confirm?.(marked);
         if (owner) owner.drain = undefined;
@@ -9208,6 +9658,7 @@ class GenerationJobManagerClass {
     providerExecutionId: string,
     terminalPersistencePending?: true,
     outcome?: FixedResumeOutcome,
+    alreadyDrained = false,
   ): Promise<boolean> {
     if (providerExecutionId.length === 0 || providerExecutionId.length > 128) {
       return false;
@@ -9254,14 +9705,15 @@ class GenerationJobManagerClass {
       }
       return true;
     };
-    const mark = () =>
-      store.markProviderExecutionDrained?.(
+    const mark = async () =>
+      alreadyDrained ||
+      (await store.markProviderExecutionDrained?.(
         streamId,
         expectedCreatedAt,
         providerExecutionId,
         terminalPersistencePending,
         ...(outcome ? [outcome] : []),
-      ) ?? Promise.resolve(false);
+      )) === true;
     const recovery = terminalPersistencePending !== true ? owner?.redisRecovery : undefined;
     if (!(await retryRedisFinalization(recovery, recover))) return false;
     if (privateStream && this.openProviderExecutions.get(key) !== owner) return false;
@@ -9363,7 +9815,20 @@ class GenerationJobManagerClass {
       )
         return false;
     }
-    return this.recordProviderExecutionDrain(streamId, expectedCreatedAt, providerExecutionId);
+    /* Drained as read above. The mark that repeats it is refused for a run that was taken over. */
+    if (
+      await this.recordProviderExecutionDrain(
+        streamId,
+        expectedCreatedAt,
+        providerExecutionId,
+        undefined,
+        undefined,
+        job.providerLeaseRevoked === providerExecutionId,
+      )
+    )
+      return true;
+    // The worker and a reader may release together: the first one removes the job.
+    return (await this.jobStore.getJob(streamId)) == null;
   }
 
   async claimConversation(
@@ -9398,7 +9863,7 @@ class GenerationJobManagerClass {
     createdAt: number,
     provider: string,
     recovery: number | undefined,
-    policy: false | { ttlMs: number; graceMs: number } | undefined,
+    policy: false | ProviderLeasePolicy | undefined,
   ): Promise<boolean> {
     if (!this._isRedis) {
       return this.beginProviderExecution(streamId, createdAt, provider, undefined, recovery);
@@ -9423,7 +9888,7 @@ class GenerationJobManagerClass {
       (job.mcpRequestBody?.conversationId != null &&
         job.mcpRequestBody.conversationId !== job.conversationId)
     ) {
-      return this.beginProviderExecution(streamId, createdAt, provider, undefined, recovery);
+      return this.startProvider(streamId, createdAt, provider, { recovery, sign: lease });
     }
     const scope = {
       user: job.userId,
@@ -9433,14 +9898,10 @@ class GenerationJobManagerClass {
     const writeEpoch = job.providerWriteEpoch ?? generationWriteEpoch(createdAt);
     if (!this.generationFence || !(await this.generationFence.advance(scope, writeEpoch)))
       return false;
-    const started = await this.beginProviderExecution(
-      streamId,
-      createdAt,
-      provider,
-      undefined,
+    const started = await this.startProvider(streamId, createdAt, provider, {
       recovery,
-      lease,
-    );
+      fenced: lease,
+    });
     if (started) {
       bindGenerationWrites(scope, writeEpoch);
       const key = this.providerExecutionKey(streamId, createdAt, provider);
@@ -9460,7 +9921,31 @@ class GenerationJobManagerClass {
     providerExecutionId: string,
     ownerId?: string,
     redisRecoveryTimeoutMs?: number,
-    leasePolicy?: { ttlMs: number; graceMs: number },
+  ): Promise<boolean> {
+    return this.startProvider(streamId, expectedCreatedAt, providerExecutionId, {
+      ownerId,
+      recovery: redisRecoveryTimeoutMs,
+      sign: this.providerLease,
+    });
+  }
+
+  /** `fenced` lets a successor replace the run when its lease expired; `sign` only tells
+   * that its process is alive. */
+  private async startProvider(
+    streamId: string,
+    expectedCreatedAt: number,
+    providerExecutionId: string,
+    {
+      ownerId,
+      recovery: redisRecoveryTimeoutMs,
+      fenced: leasePolicy,
+      sign: signPolicy,
+    }: {
+      ownerId?: string;
+      recovery?: number;
+      fenced?: ProviderLeasePolicy;
+      sign?: false | ProviderLeasePolicy;
+    },
   ): Promise<boolean> {
     if (providerExecutionId.length === 0 || providerExecutionId.length > 128) {
       return false;
@@ -9490,17 +9975,21 @@ class GenerationJobManagerClass {
         : undefined;
     if (!this.openProviderExecution(streamId, expectedCreatedAt, providerExecutionId, recovery))
       return false;
+    const sign =
+      this._isRedis && signPolicy && this.jobStore.renewProviderLease
+        ? { ...signPolicy, token: '' }
+        : undefined;
+    const signedAt = performance.now();
     let started: boolean;
     try {
       if (leasePolicy != null) {
         const store = this.jobStore;
         const runtime = this.runtimeState.get(streamId);
-        const renew = store.renewProviderLease?.bind(store);
         const key = this.providerExecutionKey(streamId, expectedCreatedAt, providerExecutionId);
         const entry = this.openProviderExecutions.get(key);
         if (
           !this.generationFence ||
-          !renew ||
+          !store.renewProviderLease ||
           !entry ||
           runtime?.createdAt !== expectedCreatedAt ||
           runtime.abortController.signal.aborted
@@ -9518,53 +10007,28 @@ class GenerationJobManagerClass {
           lease,
         );
         if (started) {
-          const controller = runtime.abortController;
-          const monitor = monitorProviderLease({
-            ...lease,
-            startedAt: sentAt,
-            signal: controller.signal,
-            completed: () => this.completedProviderSignals.has(controller.signal),
-            renew: () => renew(streamId, expectedCreatedAt, providerExecutionId, lease),
-            unreachable: (error) =>
-              logger.warn(
-                '[GenerationJobManager] Provider lease renewal failed; generation continues behind the write fence',
-                getSafeErrorMetadata(error),
-              ),
-            lost: () => {
-              if (
-                this.openProviderExecutions.get(key) === entry &&
-                this.runtimeState.get(streamId) === runtime
-              ) {
-                controller.abort(REDIS_STREAM_INTERRUPTED);
-              }
-            },
-          });
-          entry.stopLease = monitor.stop;
-          entry.beginLeaseDrain = monitor.beginDrain;
-          entry.workspaceDispatch = monitor;
+          entry.workspaceDispatch = this.watchProviderLease(
+            { streamId, createdAt: expectedCreatedAt, provider: providerExecutionId },
+            lease,
+            sentAt,
+          );
           if (
             this.openProviderExecutions.get(key) !== entry ||
             this.shuttingDown ||
             runtime.abortController.signal.aborted
           ) {
-            entry.stopLease();
+            entry.stopLease?.();
             started = false;
           }
         }
       } else
-        started =
-          ownerId == null
-            ? ((await this.jobStore.beginProviderExecution?.(
-                streamId,
-                expectedCreatedAt,
-                providerExecutionId,
-              )) ?? false)
-            : await this.jobStore.beginProviderExecution(
-                streamId,
-                expectedCreatedAt,
-                providerExecutionId,
-                ownerId,
-              );
+        started = await this.jobStore.beginProviderExecution(
+          streamId,
+          expectedCreatedAt,
+          providerExecutionId,
+          ownerId,
+          sign,
+        );
     } catch (error) {
       if (leasePolicy != null)
         this.closeProviderExecution(streamId, expectedCreatedAt, providerExecutionId);
@@ -9584,6 +10048,13 @@ class GenerationJobManagerClass {
           this.closeProviderExecution(streamId, expectedCreatedAt, providerExecutionId);
       }
     }
+    /** Also after a start whose answer got lost: its deadline runs, so somebody must renew it. */
+    if (started && sign && !leasePolicy)
+      this.watchProviderLease(
+        { streamId, createdAt: expectedCreatedAt, provider: providerExecutionId },
+        sign,
+        signedAt,
+      );
     if (!started) {
       this.closeProviderExecution(streamId, expectedCreatedAt, providerExecutionId);
     } else if (recovery) {
@@ -9593,6 +10064,47 @@ class GenerationJobManagerClass {
       }
     }
     return started;
+  }
+
+  /** Renews the lease of a started run until it drains, and stops the run that lost it. */
+  private watchProviderLease(
+    { streamId, createdAt, provider }: { streamId: string; createdAt: number; provider: string },
+    lease: ProviderLease,
+    startedAt: number,
+  ): WorkspaceDispatchLease | undefined {
+    const entry = this.openProviderExecutions.get(
+      this.providerExecutionKey(streamId, createdAt, provider),
+    );
+    if (!entry) return undefined;
+    const store = this.jobStore;
+    const runtime = this.runtimeState.get(streamId);
+    const controller =
+      runtime?.createdAt === createdAt ? runtime.abortController : new AbortController();
+    const monitor = monitorProviderLease({
+      ...lease,
+      startedAt,
+      signal: controller.signal,
+      completed: () => this.completedProviderSignals.has(controller.signal),
+      renew: async () =>
+        (await store.renewProviderLease?.(streamId, createdAt, provider, lease)) ?? false,
+      unreachable: (error) =>
+        logger.warn(
+          '[GenerationJobManager] Provider lease renewal failed; generation continues',
+          getSafeErrorMetadata(error),
+        ),
+      lost: () => {
+        const key = this.providerExecutionKey(streamId, createdAt, provider);
+        if (
+          this.openProviderExecutions.get(key) === entry &&
+          this.runtimeState.get(streamId) === runtime
+        ) {
+          controller.abort(REDIS_STREAM_INTERRUPTED);
+        }
+      },
+    });
+    entry.stopLease = monitor.stop;
+    entry.beginLeaseDrain = monitor.beginDrain;
+    return monitor;
   }
 
   private providerExecutionKey(
@@ -9781,6 +10293,11 @@ class GenerationJobManagerClass {
     if (!runtime || (expectedCreatedAt != null && runtime.createdAt !== expectedCreatedAt)) {
       return;
     }
+    if (this._isRedis && runtime.contentRegistered) {
+      /** A segment resumed after a pause: another replica may have run the one before it. */
+      runtime.attachmentsComplete = false;
+    }
+    runtime.contentRegistered = true;
     this.jobStore.setContentParts(streamId, contentParts, runtime.createdAt);
   }
 
@@ -10111,13 +10628,28 @@ class GenerationJobManagerClass {
     this.clearPreemptIds(runtime, runtime.createdAt, steerIds);
   }
 
+  /** The generation id survives a resume on another replica. Only the exact pause's
+   * publisher can use its local snapshot; any earlier segment of the same job is stale. */
+  private isRemotePause(job: SerializableJobData): boolean {
+    if (!this._isRedis || job.status !== 'requires_action') return false;
+    const runtime = this.runtimeState.get(job.streamId);
+    const action = job.pendingAction?.actionId;
+    return (
+      action == null ||
+      runtime?.createdAt !== job.createdAt ||
+      runtime.localPausedActionId !== action
+    );
+  }
+
   /** Stored run steps under the ones this replica has seen since, indexed against `content`. */
   private withBufferedRunSteps(
     streamId: string,
     createdAt: number,
     runSteps: Agents.RunStep[],
     content: Agents.MessageContentComplex[],
+    durableOnly = false,
   ): Agents.RunStep[] {
+    if (durableOnly) return normalizeResumeRunStepIndices(runSteps, content);
     const bufferState = this.runStepBuffers?.get(streamId);
     const bufferedRunSteps = bufferState?.createdAt === createdAt ? bufferState.steps : [];
     const runStepsById = new Map(runSteps.map((runStep) => [runStep.id, runStep]));
@@ -10125,6 +10657,16 @@ class GenerationJobManagerClass {
       runStepsById.set(runStep.id, runStep);
     }
     return normalizeResumeRunStepIndices([...runStepsById.values()], content);
+  }
+
+  /** Optional precision for a resume: without it the subscription orders from zero as before. */
+  private async readStartSequence(streamId: string): Promise<number | undefined> {
+    try {
+      return await this.eventTransport.readSequence?.(streamId);
+    } catch (error) {
+      logger.warn(`[GenerationJobManager] Failed to read start sequence for ${streamId}:`, error);
+      return undefined;
+    }
   }
 
   /**
@@ -10136,6 +10678,11 @@ class GenerationJobManagerClass {
     options?: {
       durableOnly?: boolean;
       validateEarlyBufferRecovery?: boolean;
+      /**
+       * Keeps the empty slots of rebuilt content. A run that resumes numbers its new parts after
+       * this content, so without them a new part can get an index that an open page already uses.
+       */
+      keepSlots?: boolean;
       /** Synchronous eligibility guard on both canonical reads; false means no snapshot. */
       readIf?: (job: Readonly<SerializableJobData>) => boolean;
       onContentSnapshot?: (snapshot: Awaited<ReturnType<IJobStore['getContentParts']>>) => void;
@@ -10193,14 +10740,20 @@ class GenerationJobManagerClass {
 
     options?.onCreatedSnapshot?.(jobData.createdEventEmitted === true);
 
+    const remotePause = this.isRemotePause(jobData);
+
     /** Independent reads (streamId-only): parallel to collapse 3 Redis round trips into 1.
      *  Safe despite readCachedGraph's cache-drop side effect — each call catches its own
      *  unusable-graph throw and falls back to reconstruction, so ordering cannot change the result. */
     const [result, runSteps, queuedSteers, claimedSteers] = await Promise.all([
       this.jobStore.getContentParts(streamId, jobData.createdAt, {
-        durableOnly: options?.durableOnly === true || unresolvedOverflowValidation,
+        durableOnly: options?.durableOnly === true || unresolvedOverflowValidation || remotePause,
       }),
-      this.jobStore.getRunSteps(streamId, jobData.createdAt),
+      this.jobStore.getRunSteps(
+        streamId,
+        jobData.createdAt,
+        remotePause ? { durableOnly: true } : undefined,
+      ),
       this.jobStore.peekSteers(streamId, jobData.createdAt),
       this.jobStore.peekClaimedSteers(streamId, jobData.createdAt),
     ]);
@@ -10253,11 +10806,13 @@ class GenerationJobManagerClass {
       }
     }
     const reconstructedContent = result?.content ?? [];
+    const slots = options?.keepSlots === true ? result?.slots : undefined;
     const effectiveRunSteps = this.withBufferedRunSteps(
       streamId,
       jobData.createdAt,
       runSteps,
-      reconstructedContent,
+      slots ?? reconstructedContent,
+      remotePause,
     );
     let titleEvent: t.ResumeState['titleEvent'];
     if (jobData.titleEvent) {
@@ -10316,13 +10871,13 @@ class GenerationJobManagerClass {
     ) {
       return null;
     }
-    /** Redis reconstruction has no completion event for ask_user_question.
-     * Apply the answer stamps from the generation-fenced job read so reload,
+    /** Redis reconstruction has no completion event for ask_user_question or an approval.
+     * Apply their stamps from the generation-fenced job read so reload,
      * status, resume, and abort all expose the same authoritative content. */
-    const aggregatedContent = attachAskUserQuestionAnswers(
-      reconstructedContent,
-      verifiedJob.resolvedAskUserQuestions ?? [],
-    );
+    const decidedContent = attachResolvedDecisions(reconstructedContent, verifiedJob);
+    /** `map` skips the empty slots and leaves them empty. */
+    let position = 0;
+    const aggregatedContent = slots?.map(() => decidedContent[position++]) ?? decidedContent;
 
     logger.debug(`[GenerationJobManager] getResumeState:`, {
       streamId,
@@ -10342,7 +10897,9 @@ class GenerationJobManagerClass {
       iconURL: jobData.iconURL,
       model: jobData.model,
       titleEvent,
-      replayEvents,
+      /** An action's prompt leaves only as a pending one: replayed onto a finished call, its
+       *  event would drop the output. */
+      replayEvents: replayEvents?.filter((event) => getActionPromptCallId(event) == null),
       pendingOAuthPrompts: projectPendingMCPOAuthPrompts(replayEvents, effectiveRunSteps),
       collectedUsage,
       contextUsage,
@@ -10487,7 +11044,9 @@ class GenerationJobManagerClass {
       // consume it — a store with no handler owes no action and accumulates nothing.
       {
         markHostActionPending:
-          this.approvalExpiredHandler != null || this.terminalHostActionHandler != null,
+          this.approvalExpiredHandler != null ||
+          this.expiryReasonWriter != null ||
+          this.terminalHostActionHandler != null,
       },
     );
     if (expiredJob == null) {
@@ -10510,10 +11069,29 @@ class GenerationJobManagerClass {
     return true;
   }
 
+  /**
+   * Whoever is told that an approval expired may load the chat right away, so this comes first. It
+   * needs nothing from the run, which may still be ending. A failure does not hold up the stream:
+   * the job keeps its pending marker, and a later sweep saves the reason.
+   */
+  private async saveExpiryReason(job: SerializableJobData): Promise<boolean> {
+    try {
+      await this.expiryReasonWriter?.(job);
+      return true;
+    } catch (err) {
+      logger.error(
+        `[GenerationJobManager] The reason of an expired approval was not saved: ${job.streamId}`,
+        getSafeErrorMetadata(err),
+      );
+      return false;
+    }
+  }
+
   private async runApprovalExpiredHandler(
     streamId: string,
     job: SerializableJobData,
   ): Promise<void> {
+    const saved = await this.saveExpiryReason(job);
     // An expiry racing a fixed pause drain must not consume its schedule outbox early.
     if (job.fixedScheduleToken && job.providerDrained !== true) return;
     try {
@@ -10526,6 +11104,7 @@ class GenerationJobManagerClass {
           (await this.jobStore.getContentParts(streamId, job.createdAt))?.content ?? [],
         );
       }
+      if (!saved) return;
       // Success: the durable host action is settled. Clear its pending marker, fenced to
       // this exact generation so a replacement at the same streamId keeps its own state.
       // A no-op handler (or none) clears harmlessly, so non-scheduled jobs never linger.
@@ -10713,8 +11292,9 @@ class GenerationJobManagerClass {
         // successful ack prevents duplicate work. The terminal SSE relay below is
         // separately idempotent (emitError's errorEvent flag) and always runs so a
         // loser-replica subscriber still gets a terminal event.
-        if (job.terminalHostActionPending === true && job.providerDrained !== false) {
-          await this.runApprovalExpiredHandler(streamId, job);
+        if (job.terminalHostActionPending === true) {
+          if (job.providerDrained === false) await this.saveExpiryReason(job);
+          else await this.runApprovalExpiredHandler(streamId, job);
         }
         await this.notifyApprovalExpiredRuntime(streamId, job.createdAt, runtime);
         const released = this.releaseJobOwnership(streamId, job.createdAt);
@@ -10804,6 +11384,25 @@ class GenerationJobManagerClass {
           getSafeErrorMetadata(error),
         );
       }
+    }
+  }
+
+  /** Lets a cleanup, or the end of a lost run, that is still using the store finish before shutdown
+   *  closes it, for at most `budget` ms. One that outlasts it reports its own failure. */
+  private async awaitCleanupRun(budget: number): Promise<void> {
+    if ((this.cleanupRun == null && this.lostRunSweep == null) || budget <= 0) {
+      return;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all([this.cleanupRun, this.lostRunSweep]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, budget);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -11040,6 +11639,39 @@ class GenerationJobManagerClass {
     );
   }
 
+  /**
+   * What a page shows as running: the chats whose own stream it can follow, and in `answering` the
+   * chats that runs with a stream of their own write into (`writesChat`), each with its runs. Such a
+   * run has an id of its own, which names no chat, so it is not among `activeJobIds`, where a page
+   * would ask for a chat of that id. It is named here until its answer is stored, which for a
+   * background response is after its job has ended.
+   */
+  async getActiveChatsForUser(
+    userId: string,
+    tenantId?: string,
+  ): Promise<{ activeJobIds: string[]; answering: Record<string, string[]> }> {
+    const answering = new Map<string, string[]>();
+    const isListed = (job: SerializableJobData) =>
+      isListedChatJob(job) && !isPrivateScheduleStream(job.streamId);
+    const note = (job: SerializableJobData) => {
+      if (!job.writesChat || !job.conversationId || !isListed(job)) return;
+      answering.set(job.conversationId, [
+        ...(answering.get(job.conversationId) ?? []),
+        job.streamId,
+      ]);
+    };
+    const activeJobIds = await this.jobStore.getActiveJobIdsByUser(
+      userId,
+      tenantId,
+      (job) => {
+        note(job);
+        return isListed(job) && (!job.conversationId || job.conversationId === job.streamId);
+      },
+      note,
+    );
+    return { activeJobIds, answering: Object.fromEntries(answering) };
+  }
+
   /** Returns every generation whose provider can still mutate user-owned data,
    * including a terminal generation whose controller is finishing trailing writes. */
   async getCleanupBlockingJobIdsForUser(userId: string, tenantId?: string): Promise<string[]> {
@@ -11202,6 +11834,7 @@ class GenerationJobManagerClass {
       clearInterval(this.cleanupInterval);
       this.cleanupInterval = null;
     }
+    this.stopLostRunSweep();
 
     for (const runtime of this.runtimeState.values()) {
       runtime.startupTelemetry?.end('aborted');
@@ -11218,6 +11851,7 @@ class GenerationJobManagerClass {
         ? { timeoutMs: settlementBudgetMs, deadline: settlementDeadline }
         : undefined;
     await this.finalizeOwnedJobsForShutdown(recovery);
+    await this.awaitCleanupRun(settlementDeadline - performance.now());
     this.jobStore.setStaleGenerationHandler?.(undefined);
     this.jobStore.setStaleReapHandler?.(undefined);
     await this.jobStore.destroy();

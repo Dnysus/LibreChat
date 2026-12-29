@@ -27,7 +27,7 @@ async function startWorker(graph = 'complex') {
       env: {
         ...process.env,
         SDK_RUNTIME_ID: 'remote-example',
-        SDK_RUNTIME_PORT: '8804',
+        SDK_RUNTIME_PORT: process.env.E2E_REMOTE_SDK_PORT ?? '8804',
         SDK_RUNTIME_SECRET: 'e2e-remote-sdk-fixture-secret-not-a-production-key',
         SDK_EXAMPLE_GRAPH: graph,
         SDK_EXAMPLE_LIVE_MODEL: 'false',
@@ -82,7 +82,7 @@ test('a separate custom SDK graph uses native approval, reload, events, and save
     const builder = await openAgentBuilder(page);
     await builder.getByRole('combobox', { name: 'Agent', exact: true }).click();
     await page.getByRole('option', { name: agent.name }).click();
-    await builder.getByRole('button', { name: 'Select Agent' }).click();
+    await builder.getByRole('button', { name: 'Select agent' }).click();
     const startedAt = performance.now();
     await sendMessage(page, 'Inspect the runtime bridge fixture and review the findings.');
     await expect(approvalCards(page).first(), workerOutput).toBeVisible({ timeout: 30_000 });
@@ -144,7 +144,7 @@ test('reconnects the native running-job stream and stops the separate graph', as
     const builder = await openAgentBuilder(page);
     await builder.getByRole('combobox', { name: 'Agent', exact: true }).click();
     await page.getByRole('option', { name: agent.name }).click();
-    await builder.getByRole('button', { name: 'Select Agent' }).click();
+    await builder.getByRole('button', { name: 'Select agent' }).click();
     await sendMessage(page, 'Start the inspection so I can cancel it.');
     await expect(page.getByTestId('stop-generation-button')).toBeVisible();
     await expect(page).toHaveURL(/\/c\/(?!new)[^?]+/);
@@ -186,7 +186,7 @@ test('runs the minimal SDK example through the real native UI', async ({ page },
     const builder = await openAgentBuilder(page);
     await builder.getByRole('combobox', { name: 'Agent', exact: true }).click();
     await page.getByRole('option', { name: agent.name }).click();
-    await builder.getByRole('button', { name: 'Select Agent' }).click();
+    await builder.getByRole('button', { name: 'Select agent' }).click();
     await sendMessage(page, 'Hello remote SDK.');
     await expect(
       messagesView(page).getByText('Hello from the separate SDK runtime.'),
@@ -227,7 +227,7 @@ test('reads an uploaded native attachment in a separate SDK process and saves th
     const builder = await openAgentBuilder(page);
     await builder.getByRole('combobox', { name: 'Agent', exact: true }).click();
     await page.getByRole('option', { name: agent.name }).click();
-    await builder.getByRole('button', { name: 'Select Agent' }).click();
+    await builder.getByRole('button', { name: 'Select agent' }).click();
     const content = 'sdk-native-attachment-proof,42';
     const uploaded = await uploadViaUnifiedButton(page, {
       name: 'sdk-native.csv',

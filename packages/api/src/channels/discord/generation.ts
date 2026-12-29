@@ -1,9 +1,12 @@
 import { z } from 'zod';
 import { getTenantId } from '@librechat/data-schemas';
+import { APPROVAL_EXPIRED_ERROR, ContentTypes } from 'librechat-data-provider';
 import type { AgentTriggerExecutionResult } from '~/agents/triggers/host';
 import type { AdmittedInteraction } from './commands';
+import { DISCORD_ASK_EVENT, DISCORD_EVENT_SOURCE } from '~/agents/chat/origin';
 import { createAgentTriggerEnvelope } from '~/agents/triggers/envelope';
 import { discordAskAnswer, discordAskTurn } from './ask';
+import { ownsGeneration } from '~/stream/metadata';
 import copy from './locales/en.json';
 
 interface Receipt {
@@ -11,6 +14,7 @@ interface Receipt {
   streamId?: string;
   responseMessageId?: string;
   generationCreatedAt?: number;
+  inputShown?: true;
   replaced?: true;
   settled?: true;
   agentId: string;
@@ -20,6 +24,7 @@ export const discordAskReceipt: z.ZodType<Receipt> = z.object({
   streamId: z.string().optional(),
   responseMessageId: z.string().optional(),
   generationCreatedAt: z.number().int().optional(),
+  inputShown: z.literal(true).optional(),
   replaced: z.literal(true).optional(),
   settled: z.literal(true).optional(),
   agentId: z.string(),
@@ -35,12 +40,17 @@ type Message = {
   isUserSubmitted?: boolean;
   userSubmittedPaths?: string[];
   unfinished?: boolean;
+  metadata?: Record<string, unknown>;
   text?: string;
   content?: unknown[];
   files?: unknown[];
   attachments?: unknown[];
   error?: boolean;
 };
+const expired = z.object({
+  type: z.literal(ContentTypes.ERROR),
+  error: z.literal(APPROVAL_EXPIRED_ERROR),
+});
 const partSchema = z.object({
   type: z.string(),
   text: z.union([z.string(), z.object({ value: z.string() })]).optional(),
@@ -104,14 +114,17 @@ function reply(
   link: URL,
   attachmentLimit?: number,
 ): ReturnType<typeof discordAskAnswer> | undefined {
+  const assistant = message.conversationId === conversationId && !message.isCreatedByUser;
+  if (
+    assistant &&
+    message.unfinished &&
+    (message.metadata?.stopped === true ||
+      expired.safeParse(message.content?.[message.content.length - 1]).success)
+  )
+    return { content: copy.stoppedAnswer };
   if (message.isUserSubmitted || message.userSubmittedPaths?.length)
     return { content: copy.emptyAnswer };
-  if (
-    message.conversationId === conversationId &&
-    !message.isCreatedByUser &&
-    !message.unfinished &&
-    !message.error
-  ) {
+  if (assistant && !message.unfinished && !message.error) {
     const { text, artifact } = output(message);
     if (artifact || text)
       return discordAskAnswer(text, link, artifact ? 'artifact' : false, attachmentLimit);
@@ -140,11 +153,8 @@ export function createDiscordAskGeneration(deps: {
   async function current(receipt: Receipt, owner: string): Promise<Job | undefined> {
     if (!receipt.streamId || receipt.generationCreatedAt === undefined) return;
     const job = await deps.job(receipt.streamId);
-    if (
-      job?.metadata.userId === owner &&
-      job.metadata.tenantId === getTenantId() &&
-      job.createdAt === receipt.generationCreatedAt
-    )
+    const createdAt = receipt.generationCreatedAt;
+    if (job && ownsGeneration(job, { userId: owner, tenantId: getTenantId(), createdAt }))
       return job;
   }
   return {
@@ -174,7 +184,12 @@ export function createDiscordAskGeneration(deps: {
           deliveryId: id,
           receivedAt: at,
           principal,
-          event: { id, type: 'discord.ask', occurredAt: at, source: { type: 'discord', id } },
+          event: {
+            id,
+            type: DISCORD_ASK_EVENT,
+            occurredAt: at,
+            source: { type: DISCORD_EVENT_SOURCE, id },
+          },
           input: turn.text,
           target: { agentId },
           run: { conversationId },
@@ -208,7 +223,11 @@ export function createDiscordAskGeneration(deps: {
       webBase: string,
       cutoff: boolean,
       attachmentLimit?: number,
-    ): Promise<ReturnType<typeof discordAskAnswer> | null> {
+    ): Promise<
+      | ReturnType<typeof discordAskAnswer>
+      | { input: ReturnType<typeof discordAskAnswer>; responseMessageId?: string }
+      | null
+    > {
       const link = new URL(webBase);
       link.pathname = link.pathname.replace(/\/$/, '') + '/c/' + receipt.conversationId;
       if (receipt.settled) {
@@ -230,16 +249,24 @@ export function createDiscordAskGeneration(deps: {
       const job = await current(receipt, owner);
       if (job?.status === 'error' || job?.status === 'aborted')
         return { content: copy.stoppedAnswer };
-      if (job?.status === 'requires_action') return discordAskAnswer('', link, 'input');
-      if (job?.status === 'running' && receipt.streamId) {
-        const state = await deps.resume(receipt.streamId, job.createdAt);
-        if (state?.pendingOAuthPrompts?.length) return discordAskAnswer('', link, 'input');
-        return cutoff ? discordAskAnswer('', link, true) : null;
+      if (job?.status === 'requires_action' || job?.status === 'running') {
+        if (job.status === 'running' && receipt.streamId) {
+          const state = await deps.resume(receipt.streamId, job.createdAt);
+          if (!state?.pendingOAuthPrompts?.length)
+            return cutoff ? discordAskAnswer('', link, true) : null;
+        }
+        return {
+          input: discordAskAnswer('', link, 'input'),
+          responseMessageId: receipt.responseMessageId ?? job.metadata.responseMessageId,
+        };
       }
       const messageId = receipt.responseMessageId ?? job?.metadata.responseMessageId;
       const message = messageId && (await deps.message({ user: owner, messageId }));
       const found = message && reply(message, receipt.conversationId, link, attachmentLimit);
       if (found) return found;
+      // Deletion drains the paused job directly and removes its saved reply.
+      if (receipt.inputShown && !job && messageId && !message)
+        return { content: copy.stoppedAnswer };
       if ((job?.status === 'complete' && message && !message.unfinished) || (!job && !messageId))
         return { content: copy.emptyAnswer };
       return cutoff ? discordAskAnswer('', link, true) : null;
