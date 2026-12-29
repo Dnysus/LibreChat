@@ -48,7 +48,7 @@ services:
     command: mongod --noauth
   meilisearch:
     container_name: chat-meilisearch
-    image: getmeili/meilisearch:v1.56
+    image: getmeili/meilisearch:v1.60
     # restart: always
     expose:
       - 7700
