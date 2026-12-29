@@ -208,7 +208,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-simple-import-sort": "^14.0.0",
     "eslint-plugin-sonarjs": "4.2.3",
-    "globals": "^15.14.0",
+    "globals": "^17.15.1",
     "husky": "^9.1.7",
     "jest": "^30.5.2",
     "lighthouse": "13.9.1",
