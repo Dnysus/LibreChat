@@ -91,7 +91,7 @@
     "lodash": "^4.17.23",
     "meilisearch": "^0.64.2",
     "mongoose": "^8.24.15",
-    "nanoid": "^3.3.18",
+    "nanoid": "^6.0.2",
     "winston": "^3.17.0",
     "winston-daily-rotate-file": "^5.0.0"
   },
