@@ -33,7 +33,7 @@
     "@ariakit/react-components": "^0.8.1",
     "@codesandbox/sandpack-react": "^2.20.0",
     "@dicebear/collection": "^9.4.3",
-    "@dicebear/core": "^9.4.3",
+    "@dicebear/core": "^11.2.1",
     "@headlessui/react": "^2.2.10",
     "@hyperdx/otel-web": "0.20.0",
     "@hyperdx/otel-web-session-recorder": "2.0.0",
