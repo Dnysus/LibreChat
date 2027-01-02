@@ -58,7 +58,7 @@
     "@types/jest": "^30.0.0",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^24.12.4",
-    "@types/react": "^18.2.18",
+    "@types/react": "^19.3.4",
     "jest": "^30.5.2",
     "jest-junit": "^17.0.0",
     "openapi-types": "^12.1.3",
