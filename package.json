@@ -194,7 +194,7 @@
     "@types/react-virtualized": "^9.22.0",
     "brace-expansion": "^2.1.2",
     "caniuse-lite": "^1.0.30001835",
-    "cross-env": "^7.0.3",
+    "cross-env": "^10.1.0",
     "elliptic": "^6.6.1",
     "eslint": "^10.17.0",
     "eslint-config-prettier": "^10.2.0",
