@@ -134,7 +134,7 @@
     "bcryptjs": "^2.4.3",
     "connect-redis": "^8.1.0",
     "dedent": "^1.7.2",
-    "dompurify": "^3.5.2",
+    "dompurify": "^3.5.3",
     "eventsource": "^3.0.2",
     "express": "^5.1.0",
     "express-session": "^1.18.2",
